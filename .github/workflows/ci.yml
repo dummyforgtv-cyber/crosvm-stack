@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch or SHA to test
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or SHA to test (default is the selected branch)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  health_checks:
+    name: health_checks (${{ inputs.ref || github.ref_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+      - name: Run health checks in the crosvm dev container
+        run: |
+          set -euxo pipefail
+          IMAGE="gcr.io/crosvm-infra/crosvm_dev:$(cat tools/impl/dev_container/version)"
+          docker pull "$IMAGE"
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e CARGO_TERM_COLOR=always \
+            "$IMAGE" ./tools/presubmit --no-delta health_checks
+
+  linux_x86_64:
+    name: linux_x86_64 (${{ inputs.ref || github.ref_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+      - name: Enable /dev/kvm if present
+        id: kvm
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sleep 2
+            ls -l /dev/kvm
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+              echo "available=true" >> "$GITHUB_OUTPUT"
+              echo "KVM available" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              echo "KVM device present but not accessible; VM tests skipped" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "/dev/kvm not present; VM integration tests skipped" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Run linux_x86_64 checks in the crosvm dev container
+        run: |
+          set -euxo pipefail
+          IMAGE="gcr.io/crosvm-infra/crosvm_dev:$(cat tools/impl/dev_container/version)"
+          docker pull "$IMAGE"
+          KVM_ARGS=()
+          if [ "${{ steps.kvm.outputs.available }}" = "true" ]; then
+            KVM_ARGS=(--device /dev/kvm)
+          fi
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e CARGO_TERM_COLOR=always "${KVM_ARGS[@]}" \
+            "$IMAGE" ./tools/presubmit --no-delta linux_x86_64
