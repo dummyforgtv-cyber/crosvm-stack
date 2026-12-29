@@ -40,7 +40,7 @@ jobs:
           IMAGE="gcr.io/crosvm-infra/crosvm_dev:$(cat tools/impl/dev_container/version)"
           docker pull "$IMAGE"
           docker run --rm -v "$PWD:/workspace" -w /workspace \
-            -e CARGO_TERM_COLOR=always \
+            -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
             "$IMAGE" ./tools/presubmit --no-delta health_checks
 
   linux_x86_64:
@@ -82,5 +82,5 @@ jobs:
             KVM_ARGS=(--device /dev/kvm)
           fi
           docker run --rm -v "$PWD:/workspace" -w /workspace \
-            -e CARGO_TERM_COLOR=always "${KVM_ARGS[@]}" \
+            -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace "${KVM_ARGS[@]}" \
             "$IMAGE" ./tools/presubmit --no-delta linux_x86_64
