@@ -52,6 +52,30 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
+      # /dev/kvm is deliberately not passed to this job. Without writable /dev/kvm,
+      # presubmit's crosvm_tests_x86_64 runs the unit tests only and skips the VM
+      # integration tests, which run in the informational vm_integration job below.
+      - name: Run linux_x86_64 checks in the crosvm dev container
+        run: |
+          set -euxo pipefail
+          IMAGE="gcr.io/crosvm-infra/crosvm_dev:$(cat tools/impl/dev_container/version)"
+          docker pull "$IMAGE"
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
+            "$IMAGE" ./tools/presubmit --no-delta --no-parallel linux_x86_64
+
+  # Informational: VM integration tests (including e2e) are flaky on GitHub-hosted runners.
+  # A failure here is shown on the job but does not fail the workflow run.
+  vm_integration:
+    name: vm_integration (${{ inputs.ref || github.ref_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
       - name: Enable /dev/kvm if present
         id: kvm
         run: |
@@ -63,36 +87,31 @@ jobs:
             ls -l /dev/kvm
             if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
               echo "available=true" >> "$GITHUB_OUTPUT"
-              echo "KVM available" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "available=false" >> "$GITHUB_OUTPUT"
-              echo "KVM device present but not accessible; VM tests skipped" >> "$GITHUB_STEP_SUMMARY"
+              echo "KVM device present but not accessible; VM integration tests skipped" >> "$GITHUB_STEP_SUMMARY"
             fi
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "/dev/kvm not present; VM integration tests skipped" >> "$GITHUB_STEP_SUMMARY"
           fi
-      # GitHub-hosted runners oversubscribe the VM e2e tests when nextest uses one thread per
-      # CPU: guests stall (RCU stall warnings, "closure timed out") and whole batches time out.
       # Cap nextest at 2 test threads. run_tests copies .config/nextest.toml into the
       # integration test package, so this applies inside the test VM too. The file is only
       # changed in the CI workspace, never committed to upstream or feature branches.
       - name: Limit nextest parallelism for VM integration tests
+        if: steps.kvm.outputs.available == 'true'
         run: |
           set -euxo pipefail
           if ! grep -q '^test-threads' .config/nextest.toml; then
             printf '\n# crosvm-stack CI: limit parallelism on GitHub-hosted runners.\ntest-threads = 2\n' >> .config/nextest.toml
           fi
           cat .config/nextest.toml
-      - name: Run linux_x86_64 checks in the crosvm dev container
+      - name: Run VM integration tests in the crosvm dev container
+        if: steps.kvm.outputs.available == 'true'
         run: |
           set -euxo pipefail
           IMAGE="gcr.io/crosvm-infra/crosvm_dev:$(cat tools/impl/dev_container/version)"
           docker pull "$IMAGE"
-          KVM_ARGS=()
-          if [ "${{ steps.kvm.outputs.available }}" = "true" ]; then
-            KVM_ARGS=(--device /dev/kvm)
-          fi
-          docker run --rm -v "$PWD:/workspace" -w /workspace \
-            -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace "${KVM_ARGS[@]}" \
-            "$IMAGE" ./tools/presubmit --no-delta --no-parallel linux_x86_64
+          docker run --rm -v "$PWD:/workspace" -w /workspace --device /dev/kvm \
+            -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
+            "$IMAGE" ./tools/run_tests --verbose --platform x86_64 --dut=vm --no-unit-tests

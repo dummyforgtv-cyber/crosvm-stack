@@ -89,9 +89,12 @@ inside the crosvm dev container (`gcr.io/crosvm-infra/crosvm_dev`, version from
 
 - `health_checks`: `./tools/presubmit --no-delta --no-parallel health_checks` (format, clippy-free
   checks, cargo doc, python checks), the same group as crosvm's health_check builder.
-- `linux_x86_64`: `./tools/presubmit --no-delta --no-parallel linux_x86_64` (clippy, builds, unit
-  tests, and VM integration tests when `/dev/kvm` is writable), the same group as the linux_x86_64
-  builder.
+- `linux_x86_64`: `./tools/presubmit --no-delta --no-parallel linux_x86_64` (clippy, builds and unit
+  tests), the same group as the linux_x86_64 builder. `/dev/kvm` is not passed to this job, so the
+  VM integration tests are skipped here and run in `vm_integration` instead. Blocking.
+- `vm_integration`: `./tools/run_tests --verbose --platform x86_64 --dut=vm --no-unit-tests` with
+  `/dev/kvm`. This is the VM integration suite, including the e2e tests. Informational
+  (`continue-on-error: true`): a failure is visible on the job but does not fail the run.
 
 ### CI notes
 
@@ -107,10 +110,12 @@ inside the crosvm dev container (`gcr.io/crosvm-infra/crosvm_dev`, version from
 - `tools/restack.py` carries the ChromiumOS copyright header and is black-formatted because the
   tooling commit on `master` is checked by the copyright, python_format and python_types checks. The
   `yaml` import has type-ignore comments because the dev container has no PyYAML stubs.
-- Before `linux_x86_64`, CI appends `test-threads = 2` to `.config/nextest.toml` in the workspace
-  only. On GitHub-hosted runners the VM e2e tests were flaky at the default parallelism: guests
-  stalled (guest kernel RCU stall warnings, `closure timed out`) and batches of unrelated e2e tests
-  failed or timed out. Across the first three runs, 3 of 5 completed `linux_x86_64` jobs failed this
-  way, on `master` and on `feature/uring-cancel` alike. The same commits passed on other runs.
-  `run_tests` copies `.config/nextest.toml` into the integration test package, so the limit applies
-  inside the test VM. Unit tests, clippy and builds stay blocking, and so does e2e.
+- VM integration tests are flaky on GitHub-hosted runners. Guests stall (guest kernel RCU stall
+  warnings, `Failed to read response from guest` / `closure timed out`), and batches of unrelated
+  e2e tests fail or time out. Of the completed `linux_x86_64` jobs that ran the VM tests, some
+  passed and some failed on the same commits, on both `master` and `feature/uring-cancel`. Capping
+  nextest at 2 test threads (`test-threads = 2` in `.config/nextest.toml`, workspace only) reduced
+  the damage but did not stop it: `feature/uring-cancel` still failed `pmem_ext2`,
+  `pmem_ext2_manyfiles` and three `vhost_user_console_*` tests, all of which passed on an earlier
+  run of the same commit. So the VM suite moved to the separate `vm_integration` job, which is
+  informational. Unit tests, clippy and builds stay blocking in `linux_x86_64`.
