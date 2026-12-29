@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright 2026 The ChromiumOS Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
 """Continuously rebase crosvm feature branches onto upstream and rebuild master.
 
 Branch model (see STACK.md):
@@ -24,9 +28,9 @@ import urllib.request
 from pathlib import Path
 
 try:
-    import yaml
+    import yaml  # type: ignore[import-untyped]
 except ImportError:  # pragma: no cover
-    yaml = None
+    yaml = None  # type: ignore[assignment]
 
 CONFIG_BRANCH = "stack-config"
 RERERE_BRANCH = "rerere-cache"
@@ -45,7 +49,9 @@ def log(msg):
 
 
 def git(*args, check=True):
-    res = subprocess.run(["git", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    res = subprocess.run(
+        ["git", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
     if check and res.returncode != 0:
         raise RuntimeError(
             f"git {' '.join(args)} failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
@@ -116,7 +122,9 @@ def fetch_feature_source(feat):
         git("fetch", "--no-tags", url, f"+{ref}:refs/restack/src")
         tip = rev("refs/restack/src")
         if tip != cur:
-            raise RuntimeError(f"fetched {tip} but Gerrit reports current revision {cur}")
+            raise RuntimeError(
+                f"fetched {tip} but Gerrit reports current revision {cur}"
+            )
         return tip, f"Gerrit {change} ps{ps} ({info.get('status')})"
     if kind == "git":
         url = src["url"]
@@ -133,7 +141,9 @@ def feature_base(tip, upstream, explicit_base):
         if not base:
             raise RuntimeError(f"configured base {explicit_base} not found")
         if not is_ancestor(base, tip):
-            raise RuntimeError(f"configured base {explicit_base} is not an ancestor of the feature tip")
+            raise RuntimeError(
+                f"configured base {explicit_base} is not an ancestor of the feature tip"
+            )
         return base
     return out("merge-base", tip, upstream)
 
@@ -141,7 +151,10 @@ def feature_base(tip, upstream, explicit_base):
 def replay(base, tip, onto):
     """Replay base..tip onto onto. Returns (new_tip, None) or (None, error)."""
     if out("rev-list", "--merges", f"{base}..{tip}"):
-        return None, "feature range contains merge commits; set an explicit base or linearize"
+        return (
+            None,
+            "feature range contains merge commits; set an explicit base or linearize",
+        )
     git("checkout", "-q", "--detach", onto)
     r = git("cherry-pick", "--no-gpg-sign", f"{base}..{tip}", check=False)
     if r.returncode != 0:
@@ -150,7 +163,10 @@ def replay(base, tip, onto):
         git("reset", "-q", "--hard")
         if conflicts:
             return None, "rebase conflict in: " + ", ".join(conflicts.splitlines())
-        return None, "cherry-pick failed: " + (r.stderr.strip().splitlines() or ["?"])[-1]
+        return (
+            None,
+            "cherry-pick failed: " + (r.stderr.strip().splitlines() or ["?"])[-1],
+        )
     return out("rev-parse", "HEAD"), None
 
 
@@ -180,10 +196,17 @@ def save_rerere(remote, rr):
     with tempfile.TemporaryDirectory() as td:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / "index"))
         subprocess.run(
-            ["git", "--work-tree", str(rr), "add", "-A", "-f", "."], cwd=rr, env=env, check=True
+            ["git", "--work-tree", str(rr), "add", "-A", "-f", "."],
+            cwd=rr,
+            env=env,
+            check=True,
         )
         tree = subprocess.run(
-            ["git", "write-tree"], env=env, stdout=subprocess.PIPE, text=True, check=True
+            ["git", "write-tree"],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
         ).stdout.strip()
     parent = remote_ref(remote, RERERE_BRANCH)
     if parent and out("rev-parse", f"{parent}^{{tree}}") == tree:
@@ -211,7 +234,9 @@ def try_merge(feature_sha, message):
     if merge_in_progress() and not left:
         git("commit", "--no-edit", "--no-gpg-sign")
         return True, "resolved by rerere"
-    conflicts = ", ".join(left) or (r.stderr.strip().splitlines() or ["merge failed"])[-1]
+    conflicts = (
+        ", ".join(left) or (r.stderr.strip().splitlines() or ["merge failed"])[-1]
+    )
     git("merge", "--abort", check=False)
     git("reset", "-q", "--hard")
     return False, conflicts
@@ -227,11 +252,20 @@ def build_main(upstream, included):
         ok, why = try_merge(sha, f"stack: merge {name} into upstream")
         if ok:
             return out("rev-parse", "HEAD"), "single-feature --no-ff merge", {}
-        return upstream, "feature failed to merge; master = upstream", {name: f"merge conflict: {why}"}
+        return (
+            upstream,
+            "feature failed to merge; master = upstream",
+            {name: f"merge conflict: {why}"},
+        )
     names = " ".join(n for n, _ in included)
     r = git(
-        "merge", "--no-ff", "--no-edit", "-m", f"stack: octopus merge of {names}",
-        *[sha for _, sha in included], check=False,
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        "-m",
+        f"stack: octopus merge of {names}",
+        *[sha for _, sha in included],
+        check=False,
     )
     if r.returncode == 0:
         return out("rev-parse", "HEAD"), "octopus", {}
@@ -247,7 +281,11 @@ def build_main(upstream, included):
         else:
             dropped[name] = f"merge conflict: {why}"
             log(f"{name}: merge conflict: {why}")
-    return out("rev-parse", "HEAD"), "sequential merges with rerere (octopus failed)", dropped
+    return (
+        out("rev-parse", "HEAD"),
+        "sequential merges with rerere (octopus failed)",
+        dropped,
+    )
 
 
 def overlay_tooling(remote, main_sha):
@@ -259,13 +297,19 @@ def overlay_tooling(remote, main_sha):
     for p in TOOLING_PATHS:
         clash = [e for e in existing if e == p or e.startswith(p + "/")]
         if clash:
-            raise RuntimeError(f"upstream contains {clash[0]}, which collides with stack tooling")
+            raise RuntimeError(
+                f"upstream contains {clash[0]}, which collides with stack tooling"
+            )
     present = [p for p in TOOLING_PATHS if out("ls-tree", "--name-only", cfg, "--", p)]
     git("checkout", cfg, "--", *present)
     git("add", "-f", "--", *present)
     tree = out("write-tree")
     commit = out(
-        "commit-tree", tree, "-p", main_sha, "-m",
+        "commit-tree",
+        tree,
+        "-p",
+        main_sha,
+        "-m",
         f"stack: tooling from {CONFIG_BRANCH}@{cfg[:12]}\n\n"
         "Adds stack.yaml, STACK.md, tools/restack.py and workflows on top of the\n"
         "regenerated integration branch. Edit them on stack-config, not here.",
@@ -280,7 +324,9 @@ def gh_available():
 
 
 def gh(*args, check=True):
-    res = subprocess.run(["gh", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    res = subprocess.run(
+        ["gh", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
     if check and res.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed: {res.stderr}")
     return res.stdout.strip()
@@ -289,10 +335,35 @@ def gh(*args, check=True):
 def sync_issues(repo, failures, successes):
     if DRY_RUN:
         return
-    gh("label", "create", ISSUE_LABEL, "--repo", repo, "--color", "d73a4a",
-       "--description", "Feature failed to rebase or merge during restack", check=False)
-    existing = json.loads(gh("issue", "list", "--repo", repo, "--label", ISSUE_LABEL,
-                             "--state", "open", "--limit", "200", "--json", "number,title") or "[]")
+    gh(
+        "label",
+        "create",
+        ISSUE_LABEL,
+        "--repo",
+        repo,
+        "--color",
+        "d73a4a",
+        "--description",
+        "Feature failed to rebase or merge during restack",
+        check=False,
+    )
+    existing = json.loads(
+        gh(
+            "issue",
+            "list",
+            "--repo",
+            repo,
+            "--label",
+            ISSUE_LABEL,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title",
+        )
+        or "[]"
+    )
     by_name = {}
     for i in existing:
         m = re.match(r"restack-conflict: (\S+)", i["title"])
@@ -300,38 +371,78 @@ def sync_issues(repo, failures, successes):
             by_name[m.group(1)] = i["number"]
     for name, detail in failures.items():
         title = f"restack-conflict: {name}"
-        body = (f"Feature {name} failed during restack.\n\n{detail}\n\n"
-                f"Run: {os.environ.get('RUN_URL', 'local')}")
+        body = (
+            f"Feature {name} failed during restack.\n\n{detail}\n\n"
+            f"Run: {os.environ.get('RUN_URL', 'local')}"
+        )
         if name in by_name:
             gh("issue", "edit", str(by_name[name]), "--repo", repo, "--body", body)
             log(f"updated issue #{by_name[name]} for {name}")
         else:
-            url = gh("issue", "create", "--repo", repo, "--title", title,
-                     "--label", ISSUE_LABEL, "--body", body)
+            url = gh(
+                "issue",
+                "create",
+                "--repo",
+                repo,
+                "--title",
+                title,
+                "--label",
+                ISSUE_LABEL,
+                "--body",
+                body,
+            )
             log(f"opened issue for {name}: {url}")
     for name in successes:
         if name in by_name and name not in failures:
-            gh("issue", "close", str(by_name[name]), "--repo", repo,
-               "--comment", f"{name} rebased and merged cleanly again.")
+            gh(
+                "issue",
+                "close",
+                str(by_name[name]),
+                "--repo",
+                repo,
+                "--comment",
+                f"{name} rebased and merged cleanly again.",
+            )
             log(f"closed issue #{by_name[name]} for {name}")
 
 
 def main():
     global DRY_RUN
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--remote", default="origin", help="remote holding the stack branches")
-    ap.add_argument("--config", default=None, help="local config file (default: stack.yaml on stack-config)")
-    ap.add_argument("--dry-run", action="store_true", help="do everything except push and issue changes")
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "--remote", default="origin", help="remote holding the stack branches"
+    )
+    ap.add_argument(
+        "--config",
+        default=None,
+        help="local config file (default: stack.yaml on stack-config)",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="do everything except push and issue changes",
+    )
     ap.add_argument("--no-issues", action="store_true")
-    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/repo for issues")
+    ap.add_argument(
+        "--repo",
+        default=os.environ.get("GITHUB_REPOSITORY"),
+        help="owner/repo for issues",
+    )
     ap.add_argument("--summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     args = ap.parse_args()
     DRY_RUN = args.dry_run
     remote = args.remote
 
-    git("config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "crosvm-stack restack"))
-    git("config", "user.email",
-        os.environ.get("GIT_AUTHOR_EMAIL", "crosvm-stack@users.noreply.github.com"))
+    git(
+        "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "crosvm-stack restack")
+    )
+    git(
+        "config",
+        "user.email",
+        os.environ.get("GIT_AUTHOR_EMAIL", "crosvm-stack@users.noreply.github.com"),
+    )
 
     git("fetch", "--no-tags", remote, f"+refs/heads/*:refs/remotes/{remote}/*")
 
@@ -351,17 +462,33 @@ def main():
     # 1. upstream mirror
     up_src = up_url
     try:
-        git("fetch", "--no-tags", up_url, f"+refs/heads/{up_branch}:refs/restack/upstream")
+        git(
+            "fetch",
+            "--no-tags",
+            up_url,
+            f"+refs/heads/{up_branch}:refs/restack/upstream",
+        )
     except RuntimeError as e:
         if not up_fallback:
             raise
         log(f"fetch from {up_url} failed, trying fallback {up_fallback}: {e}")
-        git("fetch", "--no-tags", up_fallback, f"+refs/heads/{up_branch}:refs/restack/upstream")
+        git(
+            "fetch",
+            "--no-tags",
+            up_fallback,
+            f"+refs/heads/{up_branch}:refs/restack/upstream",
+        )
         up_src = up_fallback
     upstream = rev("refs/restack/upstream")
     old_upstream = remote_ref(remote, UPSTREAM_BRANCH)
-    if old_upstream and old_upstream != upstream and not is_ancestor(old_upstream, upstream):
-        sys.exit(f"{up_src} {up_branch} is not a fast-forward of mirror {old_upstream[:12]}; refusing")
+    if (
+        old_upstream
+        and old_upstream != upstream
+        and not is_ancestor(old_upstream, upstream)
+    ):
+        sys.exit(
+            f"{up_src} {up_branch} is not a fast-forward of mirror {old_upstream[:12]}; refusing"
+        )
     if old_upstream != upstream:
         push(remote, upstream, UPSTREAM_BRANCH, old_upstream)
     else:
@@ -447,7 +574,8 @@ def main():
     if old_main:
         old_parents = out("rev-list", "--parents", "-n", "1", old_main).split()[1:]
         if (
-            out("rev-parse", f"{old_main}^{{tree}}") == out("rev-parse", f"{final_main}^{{tree}}")
+            out("rev-parse", f"{old_main}^{{tree}}")
+            == out("rev-parse", f"{final_main}^{{tree}}")
             and old_parents
             and old_parents[0] == main_sha
         ):

@@ -22,7 +22,7 @@ jobs:
       ci_refs: ${{ steps.restack.outputs.ci_refs }}
       main_sha: ${{ steps.restack.outputs.main_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: stack-config
           fetch-depth: 0

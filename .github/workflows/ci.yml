@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
@@ -41,14 +41,14 @@ jobs:
           docker pull "$IMAGE"
           docker run --rm -v "$PWD:/workspace" -w /workspace \
             -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
-            "$IMAGE" ./tools/presubmit --no-delta health_checks
+            "$IMAGE" ./tools/presubmit --no-delta --no-parallel health_checks
 
   linux_x86_64:
     name: linux_x86_64 (${{ inputs.ref || github.ref_name }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
@@ -83,4 +83,4 @@ jobs:
           fi
           docker run --rm -v "$PWD:/workspace" -w /workspace \
             -e CARGO_TERM_COLOR=always -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace "${KVM_ARGS[@]}" \
-            "$IMAGE" ./tools/presubmit --no-delta linux_x86_64
+            "$IMAGE" ./tools/presubmit --no-delta --no-parallel linux_x86_64
