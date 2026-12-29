@@ -107,3 +107,10 @@ inside the crosvm dev container (`gcr.io/crosvm-infra/crosvm_dev`, version from
 - `tools/restack.py` carries the ChromiumOS copyright header and is black-formatted because the
   tooling commit on `master` is checked by the copyright, python_format and python_types checks. The
   `yaml` import has type-ignore comments because the dev container has no PyYAML stubs.
+- Before `linux_x86_64`, CI appends `test-threads = 2` to `.config/nextest.toml` in the workspace
+  only. On GitHub-hosted runners the VM e2e tests were flaky at the default parallelism: guests
+  stalled (guest kernel RCU stall warnings, `closure timed out`) and batches of unrelated e2e tests
+  failed or timed out. Across the first three runs, 3 of 5 completed `linux_x86_64` jobs failed this
+  way, on `master` and on `feature/uring-cancel` alike. The same commits passed on other runs.
+  `run_tests` copies `.config/nextest.toml` into the integration test package, so the limit applies
+  inside the test VM. Unit tests, clippy and builds stay blocking, and so does e2e.

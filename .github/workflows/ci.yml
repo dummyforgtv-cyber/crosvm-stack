@@ -72,6 +72,18 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "/dev/kvm not present; VM integration tests skipped" >> "$GITHUB_STEP_SUMMARY"
           fi
+      # GitHub-hosted runners oversubscribe the VM e2e tests when nextest uses one thread per
+      # CPU: guests stall (RCU stall warnings, "closure timed out") and whole batches time out.
+      # Cap nextest at 2 test threads. run_tests copies .config/nextest.toml into the
+      # integration test package, so this applies inside the test VM too. The file is only
+      # changed in the CI workspace, never committed to upstream or feature branches.
+      - name: Limit nextest parallelism for VM integration tests
+        run: |
+          set -euxo pipefail
+          if ! grep -q '^test-threads' .config/nextest.toml; then
+            printf '\n# crosvm-stack CI: limit parallelism on GitHub-hosted runners.\ntest-threads = 2\n' >> .config/nextest.toml
+          fi
+          cat .config/nextest.toml
       - name: Run linux_x86_64 checks in the crosvm dev container
         run: |
           set -euxo pipefail
