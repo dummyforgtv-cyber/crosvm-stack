@@ -37,11 +37,17 @@ features:
       type: gerrit
       change: 9053346      # top CL of the stack
   - name: block-speed
-    enabled: false
+    enabled: true
     source:
       type: git
       url: https://github.com/dgreid/crosvm.git
       branch: topic/block-speed
+  - name: vhost-user-hotplug
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dgreid/crosvm.git
+      branch: topic/vhost-user-hotplug
 ```
 
 - `name`: branch becomes `feature/<name>`. Letters, digits, `. _ -`.
@@ -52,6 +58,9 @@ features:
 - Git source: `url` and `branch`.
 - Optional `base`: commit where the feature starts, if the merge-base with upstream is wrong (for
   example a stack that contains merges from upstream).
+
+With all three entries enabled, the integration commit is an octopus merge with four parents:
+`upstream`, `feature/uring-cancel`, `feature/block-speed` and `feature/vhost-user-hotplug`.
 
 To add a feature, add an entry on `stack-config` and push. That push triggers restack.
 

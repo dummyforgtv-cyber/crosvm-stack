@@ -23,3 +23,10 @@ features:
       type: git
       url: https://github.com/dgreid/crosvm.git
       branch: topic/block-speed
+
+  - name: vhost-user-hotplug
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dgreid/crosvm.git
+      branch: topic/vhost-user-hotplug
