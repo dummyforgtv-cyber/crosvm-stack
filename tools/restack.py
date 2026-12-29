@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Continuously rebase crosvm feature branches onto upstream and rebuild main.
+"""Continuously rebase crosvm feature branches onto upstream and rebuild master.
 
 Branch model (see STACK.md):
   upstream      exact fast-forward mirror of Gerrit crosvm main
   feature/<n>   each enabled feature, refreshed from its source and rebased onto upstream
-  main          upstream + octopus merge of all enabled features, plus a tooling commit
+  master        upstream + octopus merge of all enabled features, plus a tooling commit
   stack-config  source of truth for stack.yaml, STACK.md, tools/restack.py, workflows
   rerere-cache  persisted git rerere conflict resolutions
 
@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover
 CONFIG_BRANCH = "stack-config"
 RERERE_BRANCH = "rerere-cache"
 UPSTREAM_BRANCH = "upstream"
-MAIN_BRANCH = "main"
+MAIN_BRANCH = "master"
 TOOLING_PATHS = ["stack.yaml", "STACK.md", "tools/restack.py", ".github/workflows"]
 ISSUE_LABEL = "restack-conflict"
 GERRIT_HOST = "https://chromium-review.googlesource.com"
@@ -227,7 +227,7 @@ def build_main(upstream, included):
         ok, why = try_merge(sha, f"stack: merge {name} into upstream")
         if ok:
             return out("rev-parse", "HEAD"), "single-feature --no-ff merge", {}
-        return upstream, "feature failed to merge; main = upstream", {name: f"merge conflict: {why}"}
+        return upstream, "feature failed to merge; master = upstream", {name: f"merge conflict: {why}"}
     names = " ".join(n for n, _ in included)
     r = git(
         "merge", "--no-ff", "--no-edit", "-m", f"stack: octopus merge of {names}",
@@ -423,7 +423,7 @@ def main():
             log(f"{name}: error: {e}")
             git("cherry-pick", "--abort", check=False)
 
-    # 4. build main
+    # 4. build master
     main_sha, strategy, dropped = build_main(upstream, included)
     for name, why in dropped.items():
         failures[name] = why
@@ -440,7 +440,7 @@ def main():
     parents = out("rev-list", "--parents", "-n", "1", main_sha).split()[1:]
     log(f"integration commit {main_sha} via {strategy}; parents={len(parents)}")
 
-    # 5. tooling commit + push main
+    # 5. tooling commit + push master
     final_main = overlay_tooling(remote, main_sha)
     old_main = remote_ref(remote, MAIN_BRANCH)
     skip = False
@@ -453,7 +453,7 @@ def main():
         ):
             skip = True
     if skip:
-        log("main unchanged; not pushing")
+        log("master unchanged; not pushing")
         final_main = old_main
     else:
         push(remote, final_main, MAIN_BRANCH, old_main)
@@ -474,7 +474,7 @@ def main():
         "## Restack summary",
         "",
         f"- upstream: {upstream} (from {up_src})",
-        f"- main: {final_main}" + (" (unchanged, not pushed)" if skip else ""),
+        f"- master: {final_main}" + (" (unchanged, not pushed)" if skip else ""),
         f"- integration commit: {main_sha} via {strategy} ({len(parents)} parents)",
         f"- merged features: {', '.join(merged_names) or 'none'}",
         "",

@@ -10,17 +10,17 @@ current upstream and combined with an octopus merge.
 |---|---|
 | `upstream` | Exact fast-forward mirror of Gerrit `main`. Never modified otherwise; restack refuses a non-fast-forward. |
 | `feature/<name>` | One branch per enabled feature, refreshed from its source and rebased onto `upstream` on every run. Force-pushed with `--force-with-lease`. |
-| `main` (default) | `upstream` + octopus merge of all enabled features that rebased and merged cleanly, plus one tooling commit on top. Regenerated and force-pushed every run. |
+| `master` (default) | `upstream` + octopus merge of all enabled features that rebased and merged cleanly, plus one tooling commit on top. Regenerated and force-pushed every run. |
 | `stack-config` | Source of truth for `stack.yaml`, `STACK.md`, `tools/restack.py` and `.github/workflows/`. Edit configuration here. |
 | `rerere-cache` | Saved `git rerere` conflict resolutions, used by the sequential-merge fallback. Created on first use. |
 
-### Why a tooling commit on `main`
+### Why a tooling commit on `master`
 
 Scheduled workflows only run from the default branch, and the default branch here is the
-regenerated `main`. So the workflows, README and script cannot live only on `stack-config`.
+regenerated `master`. So the workflows, README and script cannot live only on `stack-config`.
 Instead, `stack-config` is the source of truth, and every restack copies those files onto
-`main` as a final commit (`stack: tooling from stack-config@...`). Changes pushed to `main`
-directly are overwritten on the next run. `main` stays browsable and CI on `main` sees the
+`master` as a final commit (`stack: tooling from stack-config@...`). Changes pushed to `master`
+directly are overwritten on the next run. `master` stays browsable and CI on `master` sees the
 same workflow files.
 
 ## Configuration: `stack.yaml`
@@ -68,11 +68,11 @@ Runs every 3 hours, on `workflow_dispatch`, and on pushes to `stack-config`.
    With one feature this is an ordinary two-parent merge; with two or more it is an octopus
    merge. If the octopus fails, features are merged one at a time with `rerere` enabled.
    A feature that still conflicts is left out.
-5. Add the tooling commit and force-push `main` (`--force-with-lease`).
+5. Add the tooling commit and force-push `master` (`--force-with-lease`).
 6. Open or update an issue labeled `restack-conflict` for each feature that failed to rebase
    or merge; close it when the feature succeeds again.
-7. Write a job summary with the upstream SHA, each feature's SHA and status, and the `main` SHA.
-8. Call the CI workflow for `main` and each refreshed feature branch, because pushes made
+7. Write a job summary with the upstream SHA, each feature's SHA and status, and the `master` SHA.
+8. Call the CI workflow for `master` and each refreshed feature branch, because pushes made
    with `GITHUB_TOKEN` do not trigger workflows.
 
 Run it locally from a dedicated clone (it checks out commits and detaches HEAD):
@@ -84,7 +84,7 @@ GH_TOKEN=... python3 tools/restack.py --dry-run --no-issues
 
 ## CI (`.github/workflows/ci.yml`)
 
-Runs on pushes to `main` and `feature/*`, on pull requests, and when called by restack.
+Runs on pushes to `master` and `feature/*`, on pull requests, and when called by restack.
 Jobs run inside the crosvm dev container (`gcr.io/crosvm-infra/crosvm_dev`, version from
 `tools/impl/dev_container/version`), with submodules checked out recursively:
 
