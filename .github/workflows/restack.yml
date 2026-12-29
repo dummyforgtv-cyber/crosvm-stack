@@ -2,7 +2,7 @@ name: restack
 
 on:
   schedule:
-    - cron: "17 */3 * * *"
+    - cron: "17 14 * * *"  # daily, 6:17 AM PST
   workflow_dispatch:
   push:
     branches: [stack-config]

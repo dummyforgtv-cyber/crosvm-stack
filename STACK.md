@@ -57,7 +57,7 @@ To add a feature, add an entry on `stack-config` and push. That push triggers re
 
 ## Restack (`.github/workflows/restack.yml`, `tools/restack.py`)
 
-Runs every 3 hours, on `workflow_dispatch`, and on pushes to `stack-config`.
+Runs daily at 14:17 UTC (6:17 AM PST), on `workflow_dispatch`, and on pushes to `stack-config`.
 
 1. Fast-forward `upstream` from Gerrit (falls back to the GitHub mirror `google/crosvm`).
 1. Refresh each enabled feature from its source.
