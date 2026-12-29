@@ -49,9 +49,7 @@ def log(msg):
 
 
 def git(*args, check=True):
-    res = subprocess.run(
-        ["git", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    res = subprocess.run(["git", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and res.returncode != 0:
         raise RuntimeError(
             f"git {' '.join(args)} failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
@@ -122,9 +120,7 @@ def fetch_feature_source(feat):
         git("fetch", "--no-tags", url, f"+{ref}:refs/restack/src")
         tip = rev("refs/restack/src")
         if tip != cur:
-            raise RuntimeError(
-                f"fetched {tip} but Gerrit reports current revision {cur}"
-            )
+            raise RuntimeError(f"fetched {tip} but Gerrit reports current revision {cur}")
         return tip, f"Gerrit {change} ps{ps} ({info.get('status')})"
     if kind == "git":
         url = src["url"]
@@ -234,9 +230,7 @@ def try_merge(feature_sha, message):
     if merge_in_progress() and not left:
         git("commit", "--no-edit", "--no-gpg-sign")
         return True, "resolved by rerere"
-    conflicts = (
-        ", ".join(left) or (r.stderr.strip().splitlines() or ["merge failed"])[-1]
-    )
+    conflicts = ", ".join(left) or (r.stderr.strip().splitlines() or ["merge failed"])[-1]
     git("merge", "--abort", check=False)
     git("reset", "-q", "--hard")
     return False, conflicts
@@ -297,9 +291,7 @@ def overlay_tooling(remote, main_sha):
     for p in TOOLING_PATHS:
         clash = [e for e in existing if e == p or e.startswith(p + "/")]
         if clash:
-            raise RuntimeError(
-                f"upstream contains {clash[0]}, which collides with stack tooling"
-            )
+            raise RuntimeError(f"upstream contains {clash[0]}, which collides with stack tooling")
     present = [p for p in TOOLING_PATHS if out("ls-tree", "--name-only", cfg, "--", p)]
     git("checkout", cfg, "--", *present)
     git("add", "-f", "--", *present)
@@ -324,9 +316,7 @@ def gh_available():
 
 
 def gh(*args, check=True):
-    res = subprocess.run(
-        ["gh", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    res = subprocess.run(["gh", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and res.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed: {res.stderr}")
     return res.stdout.strip()
@@ -411,9 +401,7 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument(
-        "--remote", default="origin", help="remote holding the stack branches"
-    )
+    ap.add_argument("--remote", default="origin", help="remote holding the stack branches")
     ap.add_argument(
         "--config",
         default=None,
@@ -435,9 +423,7 @@ def main():
     DRY_RUN = args.dry_run
     remote = args.remote
 
-    git(
-        "config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "crosvm-stack restack")
-    )
+    git("config", "user.name", os.environ.get("GIT_AUTHOR_NAME", "crosvm-stack restack"))
     git(
         "config",
         "user.email",
@@ -481,11 +467,7 @@ def main():
         up_src = up_fallback
     upstream = rev("refs/restack/upstream")
     old_upstream = remote_ref(remote, UPSTREAM_BRANCH)
-    if (
-        old_upstream
-        and old_upstream != upstream
-        and not is_ancestor(old_upstream, upstream)
-    ):
+    if old_upstream and old_upstream != upstream and not is_ancestor(old_upstream, upstream):
         sys.exit(
             f"{up_src} {up_branch} is not a fast-forward of mirror {old_upstream[:12]}; refusing"
         )
@@ -574,8 +556,7 @@ def main():
     if old_main:
         old_parents = out("rev-list", "--parents", "-n", "1", old_main).split()[1:]
         if (
-            out("rev-parse", f"{old_main}^{{tree}}")
-            == out("rev-parse", f"{final_main}^{{tree}}")
+            out("rev-parse", f"{old_main}^{{tree}}") == out("rev-parse", f"{final_main}^{{tree}}")
             and old_parents
             and old_parents[0] == main_sha
         ):
