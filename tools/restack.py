@@ -398,7 +398,11 @@ def main():
             res["commits"] = count
             if count == 0:
                 raise RuntimeError("no commits on top of upstream (already merged?)")
-            new_tip, err = replay(base, tip, upstream)
+            if is_ancestor(upstream, tip) and not feat.get("base"):
+                # Already based on current upstream: keep the source commits unchanged.
+                new_tip, err = tip, None
+            else:
+                new_tip, err = replay(base, tip, upstream)
             if err:
                 res["status"] = "rebase-failed"
                 res["detail"] = err
