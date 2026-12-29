@@ -18,7 +18,7 @@ features:
       change: 9053346   # top of: 9053343, 9053344, 9053345, 9053346
 
   - name: block-speed
-    enabled: false
+    enabled: true
     source:
       type: git
       url: https://github.com/dgreid/crosvm.git
