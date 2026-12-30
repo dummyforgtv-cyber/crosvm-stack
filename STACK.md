@@ -76,7 +76,9 @@ Runs daily at 14:17 UTC (6:17 AM PST), on `workflow_dispatch`, and on pushes to 
    feature this is an ordinary two-parent merge; with two or more it is an octopus merge. If the
    octopus fails, features are merged one at a time with `rerere` enabled. A feature that still
    conflicts is left out.
-1. Add the tooling commit and force-push `master` (`--force-with-lease`).
+1. Add the tooling commit and force-push `master` (`--force-with-lease`). The tooling commit also
+   regenerates the status section at the top of README.md, between `<!-- stack-status:start -->` and
+   `<!-- stack-status:end -->`, preserving upstream's README below it.
 1. Open or update an issue labeled `restack-conflict` for each feature that failed to rebase or
    merge; close it when the feature succeeds again.
 1. Write a job summary with the upstream SHA, each feature's SHA and status, and the `master` SHA.

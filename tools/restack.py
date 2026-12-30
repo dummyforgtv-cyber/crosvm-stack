@@ -17,6 +17,7 @@ Run locally from a clone of the stack repo (it checks out commits; use a dedicat
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -24,8 +25,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import List
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -282,7 +286,168 @@ def build_main(upstream, included):
     )
 
 
-def overlay_tooling(remote, main_sha):
+STATUS_START = "<!-- stack-status:start -->"
+STATUS_END = "<!-- stack-status:end -->"
+
+
+def md_code(text):
+    tick = chr(96)
+    return tick + str(text).replace("|", r"\|") + tick
+
+
+def wrap_md(text):
+    return textwrap.wrap(text, width=100, break_long_words=False, break_on_hyphens=False)
+
+
+def github_repo(remote, repo):
+    """owner/repo of this stack repository."""
+    if repo:
+        return repo
+    url = git("remote", "get-url", remote, check=False).stdout.strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
+def feature_source_md(feat, base, tip):
+    src = feat["source"]
+    if src["type"] == "gerrit":
+        project = src.get("project", "crosvm/crosvm")
+        top = int(src["change"])
+        quoted_project = urllib.parse.quote(project, safe="/")
+        numbers = {}
+        try:
+            quoted = urllib.parse.quote(project, safe="")
+            related = http_json(f"{GERRIT_HOST}/changes/{quoted}~{top}/revisions/current/related")
+            for c in related.get("changes", []):
+                if c.get("_change_number") and c.get("change_id"):
+                    numbers[c["change_id"]] = c["_change_number"]
+        except Exception as e:
+            log(f"could not list related Gerrit changes for {top}: {e}")
+        links: List[str] = []
+        for body in out("log", "--reverse", "--format=%B%x00", f"{base}..{tip}").split("\x00"):
+            ids = re.findall(r"^Change-Id:\s*(\S+)\s*$", body, re.MULTILINE)
+            if not ids:
+                continue
+            cid = ids[-1]
+            if cid in numbers:
+                n = numbers[cid]
+                link = f"[{n}]({GERRIT_HOST}/c/{quoted_project}/+/{n})"
+            else:
+                link = f"[{cid[:9]}]({GERRIT_HOST}/q/{urllib.parse.quote(cid, safe='')})"
+            if link not in links:
+                links.append(link)
+        if not links:
+            links = [f"[{top}]({GERRIT_HOST}/c/{quoted_project}/+/{top})"]
+        return "Gerrit " + ", ".join(links)
+    url = src["url"]
+    branch = src["branch"]
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    if m:
+        slug = m.group(1)
+        link = f"https://github.com/{slug}/tree/{urllib.parse.quote(branch, safe='/')}"
+        return f"[{slug} {md_code(branch)}]({link})"
+    if url.endswith(".git"):
+        url = url[:-4]
+    return f"{url} {md_code(branch)}"
+
+
+def render_status(upstream, up_cfg, results, repo, now):
+    up_url = up_cfg.get("url", f"{GERRIT_GIT}/crosvm/crosvm")
+    if up_url.endswith(".git"):
+        up_url = up_url[:-4]
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repo_url = f"{server}/{repo}" if repo else None
+    up_date = datetime.datetime.fromtimestamp(
+        int(out("show", "-s", "--format=%ct", upstream)), datetime.timezone.utc
+    ).strftime("%Y-%m-%d %H:%M UTC")
+
+    lines = [STATUS_START, "", "## crosvm-stack status", ""]
+    lines += wrap_md(
+        "This branch is an automatically restacked integration of upstream crosvm plus pending "
+        "feature branches."
+    )
+    lines.append("")
+    lines += [
+        "- Upstream base:",
+        f"  [{md_code(upstream[:10])}]({up_url}/+/{upstream})",
+        f"  ({up_date})",
+    ]
+    lines.append("- Last restack: " + now.strftime("%Y-%m-%d %H:%M UTC"))
+    if repo_url:
+        badges = []
+        for wf in ("ci", "restack"):
+            badges.append(
+                f"[![{wf}]({repo_url}/actions/workflows/{wf}.yml/badge.svg?branch={MAIN_BRANCH})]"
+                f"({repo_url}/actions/workflows/{wf}.yml?query=branch%3A{MAIN_BRANCH})"
+            )
+        lines.append(f"- CI on {MAIN_BRANCH}:")
+        lines += ["  " + b for b in badges]
+    lines.append("")
+
+    rows = []
+    omitted = []
+    for r in results:
+        if not r.get("enabled"):
+            continue
+        if r.get("status") != "merged":
+            omitted.append(r)
+            continue
+        sha = r["sha"]
+        branch = r["branch"]
+        name = md_code(branch)
+        head = md_code(sha[:10])
+        if repo_url:
+            name = f"[{name}]({repo_url}/tree/{urllib.parse.quote(branch, safe='/')})"
+            head = f"[{head}]({repo_url}/commit/{sha})"
+        count = out("rev-list", "--count", f"{upstream}..{sha}")
+        rows.append([name, r.get("source_md", r.get("source", "")), head, count])
+    if rows:
+        header = ["Feature branch", "Source", "Stack head", "Commits"]
+        table = [header, ["---"] * len(header)] + rows
+        widths = [max(len(row[i]) for row in table) for i in range(len(header))]
+        for i, row in enumerate(table):
+            if i == 1:
+                lines.append("| " + " | ".join("-" * w for w in widths) + " |")
+            else:
+                lines.append(
+                    "| " + " | ".join(c.ljust(widths[j]) for j, c in enumerate(row)) + " |"
+                )
+    else:
+        lines.append("No feature branches are currently merged.")
+    lines.append("")
+    if omitted:
+        items = ", ".join(
+            f"{md_code(r['branch'])} ({r.get('status', 'not merged')})" for r in omitted
+        )
+        lines += wrap_md(f"Not merged (see the restack run summary): {items}.") + [""]
+    docs = f"{repo_url}/blob/{CONFIG_BRANCH}" if repo_url else None
+    stack_md = f"{docs}/STACK.md" if docs else "STACK.md"
+    stack_yaml = f"{docs}/stack.yaml" if docs else "stack.yaml"
+    lines += wrap_md(
+        f"To add or remove branches, see [STACK.md]({stack_md}) and "
+        f"[stack.yaml]({stack_yaml}). The original crosvm README follows."
+    )
+    lines += ["", STATUS_END]
+    return "\n".join(lines) + "\n"
+
+
+def write_status_readme(status):
+    """Prepend the generated status block to the README, replacing any previous block."""
+    path = Path("README.md")
+    original = path.read_bytes().decode("utf-8") if path.exists() else ""
+    if original.startswith(STATUS_START):
+        end = original.find(STATUS_END)
+        if end != -1:
+            original = original[end + len(STATUS_END) :]
+            if original.startswith("\n\n"):
+                original = original[2:]
+            elif original.startswith("\n"):
+                original = original[1:]
+    path.write_bytes((status + "\n" + original).encode("utf-8"))
+    git("add", "--", "README.md")
+
+
+def overlay_tooling(remote, main_sha, status=None):
     cfg = remote_ref(remote, CONFIG_BRANCH)
     if not cfg:
         raise RuntimeError(f"{CONFIG_BRANCH} branch not found on {remote}")
@@ -295,6 +460,8 @@ def overlay_tooling(remote, main_sha):
     present = [p for p in TOOLING_PATHS if out("ls-tree", "--name-only", cfg, "--", p)]
     git("checkout", cfg, "--", *present)
     git("add", "-f", "--", *present)
+    if status:
+        write_status_readme(status)
     tree = out("write-tree")
     commit = out(
         "commit-tree",
@@ -503,6 +670,7 @@ def main():
             res["source_sha"] = tip
             base = feature_base(tip, upstream, feat.get("base"))
             res["base"] = base
+            res["source_md"] = feature_source_md(feat, base, tip)
             count = int(out("rev-list", "--count", f"{base}..{tip}"))
             res["commits"] = count
             if count == 0:
@@ -550,7 +718,14 @@ def main():
     log(f"integration commit {main_sha} via {strategy}; parents={len(parents)}")
 
     # 5. tooling commit + push master
-    final_main = overlay_tooling(remote, main_sha)
+    status = render_status(
+        upstream,
+        up_cfg,
+        results,
+        github_repo(remote, args.repo),
+        datetime.datetime.now(datetime.timezone.utc),
+    )
+    final_main = overlay_tooling(remote, main_sha, status)
     old_main = remote_ref(remote, MAIN_BRANCH)
     skip = False
     if old_main:
