@@ -57,6 +57,10 @@ use crosvm::cmdline::CrossPlatformDevicesCommands;
 use sys::windows::setup_metrics_reporting;
 #[cfg(feature = "composite-disk")]
 use uuid::Uuid;
+#[cfg(feature = "pci-hotplug")]
+use vm_control::client::do_block_add;
+#[cfg(feature = "pci-hotplug")]
+use vm_control::client::do_block_remove;
 #[cfg(feature = "gpu")]
 use vm_control::client::do_gpu_display_add;
 #[cfg(feature = "gpu")]
@@ -77,6 +81,10 @@ use vm_control::client::do_swap_status;
 use vm_control::client::do_usb_attach;
 use vm_control::client::do_usb_detach;
 use vm_control::client::do_usb_list;
+#[cfg(feature = "pci-hotplug")]
+use vm_control::client::do_vhost_user_block_add;
+#[cfg(feature = "pci-hotplug")]
+use vm_control::client::do_vhost_user_block_remove;
 #[cfg(feature = "balloon")]
 use vm_control::client::handle_request;
 use vm_control::client::vms_request;
@@ -338,6 +346,50 @@ fn modify_virtio_net(cmd: cmdline::VirtioNetCommand) -> std::result::Result<(), 
                 error!("Tap device remove failed: {:?}", &e);
             })?;
             info!("Tap device removed from PCI bus {}", &c.bus);
+        }
+    };
+
+    Ok(())
+}
+
+#[cfg(feature = "pci-hotplug")]
+fn modify_virtio_block(cmd: cmdline::VirtioBlockCommand) -> std::result::Result<(), ()> {
+    match cmd.command {
+        cmdline::VirtioBlockSubCommand::Add(c) => {
+            let bus_num = do_block_add(&c.path, c.read_only, c.socket_path).map_err(|e| {
+                error!("{}", &e);
+            })?;
+            info!("Block device {} plugged to PCI bus {}", &c.path, bus_num);
+        }
+        cmdline::VirtioBlockSubCommand::Remove(c) => {
+            do_block_remove(c.bus, &c.socket_path).map_err(|e| {
+                error!("Block device remove failed: {:?}", &e);
+            })?;
+            info!("Block device removed from PCI bus {}", &c.bus);
+        }
+    };
+
+    Ok(())
+}
+
+#[cfg(feature = "pci-hotplug")]
+fn modify_vhost_user_block(cmd: cmdline::VhostUserBlockCommand) -> std::result::Result<(), ()> {
+    match cmd.command {
+        cmdline::VhostUserBlockSubCommand::Add(c) => {
+            let bus_num =
+                do_vhost_user_block_add(&c.socket_path, c.vm_socket_path).map_err(|e| {
+                    error!("Vhost-user-block add failed: {:?}", &e);
+                })?;
+            info!(
+                "Vhost-user-block device {} plugged to PCI bus {}",
+                &c.socket_path, bus_num
+            );
+        }
+        cmdline::VhostUserBlockSubCommand::Remove(c) => {
+            do_vhost_user_block_remove(c.bus, &c.vm_socket_path).map_err(|e| {
+                error!("Vhost-user-block device remove failed: {:?}", &e);
+            })?;
+            info!("Vhost-user-block device removed from PCI bus {}", &c.bus);
         }
     };
 
@@ -880,6 +932,12 @@ fn crosvm_main<I: IntoIterator<Item = String>>(args: I) -> Result<CommandStatus>
                     CrossPlatformCommands::VirtioNet(cmd) => {
                         modify_virtio_net(cmd).map_err(|_| anyhow!("virtio subcommand failed"))
                     }
+                    #[cfg(feature = "pci-hotplug")]
+                    CrossPlatformCommands::VirtioBlock(cmd) => modify_virtio_block(cmd)
+                        .map_err(|_| anyhow!("virtio-block subcommand failed")),
+                    #[cfg(feature = "pci-hotplug")]
+                    CrossPlatformCommands::VhostUserBlock(cmd) => modify_vhost_user_block(cmd)
+                        .map_err(|_| anyhow!("vhost-user-block subcommand failed")),
                     CrossPlatformCommands::Snapshot(cmd) => {
                         snapshot_vm(cmd).map_err(|_| anyhow!("snapshot subcommand failed"))
                     }

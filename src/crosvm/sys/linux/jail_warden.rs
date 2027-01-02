@@ -16,7 +16,6 @@ use base::error;
 use base::info;
 use base::syslog;
 use base::AsRawDescriptor;
-#[cfg(feature = "swap")]
 use base::AsRawDescriptors;
 use base::Pid;
 use base::Tube;
@@ -40,8 +39,12 @@ use sync::Mutex;
 use vm_memory::GuestMemory;
 
 use super::pci_hotplug_helpers::PciHotplugResourceCarrier;
+use crate::crosvm::sys::linux::pci_hotplug_helpers::build_hotplug_block_device;
 use crate::crosvm::sys::linux::pci_hotplug_helpers::build_hotplug_net_device;
+use crate::crosvm::sys::linux::pci_hotplug_helpers::build_hotplug_vhost_user_block_device;
+use crate::crosvm::sys::linux::pci_hotplug_helpers::BlockLocalParameters;
 use crate::crosvm::sys::linux::pci_hotplug_helpers::NetLocalParameters;
+use crate::crosvm::sys::linux::pci_hotplug_helpers::VhostUserBlockLocalParameters;
 use crate::crosvm::sys::linux::VirtioDeviceBuilder;
 use crate::Config;
 
@@ -91,6 +94,9 @@ impl JailWardenImpl {
         metrics::push_descriptors(&mut keep_rds);
         let (main_tube, worker_tube) = Tube::pair()?;
         keep_rds.push(worker_tube.as_raw_descriptor());
+        // Guest memory fds must be kept so that devices forked from the jail warden
+        // can pass them to vhost-user backends via SET_MEM_TABLE.
+        keep_rds.append(&mut guest_memory.as_raw_descriptors());
         #[cfg(feature = "swap")]
         if let Some(swap_device_helper) = &swap_device_helper {
             keep_rds.extend(swap_device_helper.as_raw_descriptors());
@@ -186,34 +192,97 @@ fn jail_worker_process(
                 break 'worker_loop;
             }
             JailCommand::ForkDevice(hot_plug_device_builder) => {
-                let (pci_device, jail) = match hot_plug_device_builder {
-                    PciHotplugResourceCarrier::VirtioNet(net_resource_carrier) => {
-                        let net_param = &net_resource_carrier.net_param;
-                        let jail = net_param
-                            .create_jail(config.jail_config.as_ref(), VirtioDeviceType::Regular)?
-                            .ok_or(anyhow!("no jail created"))?;
-                        let net_local_parameters =
-                            NetLocalParameters::new(guest_memory.clone(), config.protection_type);
-                        let pci_device =
-                            build_hotplug_net_device(net_resource_carrier, net_local_parameters)?;
-                        (pci_device, jail)
+                let needs_guest_memory_fds = matches!(
+                    hot_plug_device_builder,
+                    PciHotplugResourceCarrier::VhostUserBlock(_)
+                );
+                let result = (|| -> Result<_> {
+                    let (pci_device, jail) = match hot_plug_device_builder {
+                        PciHotplugResourceCarrier::VirtioNet(net_resource_carrier) => {
+                            let net_param = &net_resource_carrier.net_param;
+                            let jail = net_param
+                                .create_jail(
+                                    config.jail_config.as_ref(),
+                                    VirtioDeviceType::Regular,
+                                )?
+                                .ok_or(anyhow!("no jail created"))?;
+                            let net_local_parameters = NetLocalParameters::new(
+                                guest_memory.clone(),
+                                config.protection_type,
+                            );
+                            let pci_device = build_hotplug_net_device(
+                                net_resource_carrier,
+                                net_local_parameters,
+                            )?;
+                            (pci_device, jail)
+                        }
+                        PciHotplugResourceCarrier::VirtioBlock(block_resource_carrier) => {
+                            let seccomp_policy =
+                                VirtioDeviceType::Regular.seccomp_policy_file("block");
+                            let jail =
+                                jail::simple_jail(config.jail_config.as_ref(), &seccomp_policy)?
+                                    .ok_or(anyhow!("no jail created"))?;
+                            let block_local_parameters = BlockLocalParameters::new(
+                                guest_memory.clone(),
+                                config.protection_type,
+                            );
+                            let pci_device = build_hotplug_block_device(
+                                block_resource_carrier,
+                                block_local_parameters,
+                            )?;
+                            (pci_device, jail)
+                        }
+                        PciHotplugResourceCarrier::VhostUserBlock(vhost_user_block_carrier) => {
+                            let seccomp_policy =
+                                VirtioDeviceType::VhostUser.seccomp_policy_file("block");
+                            let jail =
+                                jail::simple_jail(config.jail_config.as_ref(), &seccomp_policy)?
+                                    .ok_or(anyhow!("no jail created"))?;
+                            let local_parameters = VhostUserBlockLocalParameters::new(
+                                guest_memory.clone(),
+                                config.protection_type,
+                            );
+                            let pci_device = build_hotplug_vhost_user_block_device(
+                                vhost_user_block_carrier,
+                                local_parameters,
+                            )?;
+                            (pci_device, jail)
+                        }
+                    };
+                    Ok((pci_device, jail))
+                })();
+
+                match result {
+                    Ok((pci_device, jail)) => {
+                        let mut keep_rds = vec![];
+                        syslog::push_descriptors(&mut keep_rds);
+                        cros_tracing::push_descriptors!(&mut keep_rds);
+                        metrics::push_descriptors(&mut keep_rds);
+                        keep_rds.extend(pci_device.keep_rds());
+                        // Only vhost-user devices need guest memory FDs (for
+                        // SET_MEM_TABLE). Avoid exposing them to other device
+                        // types to limit privilege.
+                        if needs_guest_memory_fds {
+                            keep_rds.append(&mut guest_memory.as_raw_descriptors());
+                        }
+                        let proxy_device_primitive = ChildProcIntf::new(
+                            pci_device,
+                            jail,
+                            keep_rds,
+                            #[cfg(feature = "swap")]
+                            &mut swap_device_helper,
+                        )?;
+                        worker_tube
+                            .send(&JailResponse::ForkDeviceOk(proxy_device_primitive))
+                            .context("send ChildProcIntf failed.")?;
                     }
-                };
-                let mut keep_rds = vec![];
-                syslog::push_descriptors(&mut keep_rds);
-                cros_tracing::push_descriptors!(&mut keep_rds);
-                metrics::push_descriptors(&mut keep_rds);
-                keep_rds.extend(pci_device.keep_rds());
-                let proxy_device_primitive = ChildProcIntf::new(
-                    pci_device,
-                    jail,
-                    keep_rds,
-                    #[cfg(feature = "swap")]
-                    &mut swap_device_helper,
-                )?;
-                worker_tube
-                    .send(&JailResponse::ForkDeviceOk(proxy_device_primitive))
-                    .context("send ChildProcIntf failed.")?;
+                    Err(e) => {
+                        error!("ForkDevice failed: {e:#}");
+                        worker_tube
+                            .send(&JailResponse::ForkDeviceError(format!("{e:#}")))
+                            .context("send ForkDeviceError failed.")?;
+                    }
+                }
             }
         }
     }
@@ -252,6 +321,18 @@ impl JailWarden for PermissiveJailWarden {
                 let net_local_parameters =
                     NetLocalParameters::new(self.guest_memory.clone(), self.protection_type);
                 build_hotplug_net_device(net_resource_carrier, net_local_parameters)?
+            }
+            PciHotplugResourceCarrier::VirtioBlock(block_resource_carrier) => {
+                let block_local_parameters =
+                    BlockLocalParameters::new(self.guest_memory.clone(), self.protection_type);
+                build_hotplug_block_device(block_resource_carrier, block_local_parameters)?
+            }
+            PciHotplugResourceCarrier::VhostUserBlock(vhost_user_block_carrier) => {
+                let local_parameters = VhostUserBlockLocalParameters::new(
+                    self.guest_memory.clone(),
+                    self.protection_type,
+                );
+                build_hotplug_vhost_user_block_device(vhost_user_block_carrier, local_parameters)?
             }
         };
         Ok((Arc::new(Mutex::new(pci_device)), 0))

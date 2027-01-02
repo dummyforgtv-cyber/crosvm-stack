@@ -315,6 +315,29 @@ pub enum NetControlCommand {
     RemoveTap(u8),
 }
 
+/// Block control commands for adding and removing block devices.
+#[cfg(feature = "pci-hotplug")]
+#[derive(Serialize, Deserialize, Debug)]
+pub enum BlockControlCommand {
+    /// Add a block device by disk image path. read_only controls write permission.
+    AddBlock { path: String, read_only: bool },
+    /// Remove a hotplugged device on the given bus number.
+    RemoveBlock(u8),
+}
+
+/// Vhost-user-block control commands for adding and removing vhost-user-block devices.
+#[cfg(feature = "pci-hotplug")]
+#[derive(Serialize, Deserialize, Debug)]
+pub enum VhostUserBlockControlCommand {
+    /// Add a vhost-user-block device by socket path.
+    AddVhostUserBlock {
+        /// Path to the vhost-user backend socket.
+        socket_path: String,
+    },
+    /// Remove a hotplugged vhost-user-block device on the given bus number.
+    RemoveVhostUserBlock(u8),
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum UsbControlCommand {
     AttachDevice {
@@ -1790,6 +1813,12 @@ pub enum VmRequest {
     /// Command to add/remove network tap device as virtio-pci device
     #[cfg(feature = "pci-hotplug")]
     HotPlugNetCommand(NetControlCommand),
+    /// Command to add/remove block device as virtio-pci device
+    #[cfg(feature = "pci-hotplug")]
+    HotPlugBlockCommand(BlockControlCommand),
+    /// Command to add/remove vhost-user-block device as virtio-pci device
+    #[cfg(feature = "pci-hotplug")]
+    HotPlugVhostUserBlockCommand(VhostUserBlockControlCommand),
     /// Command to Snapshot devices
     Snapshot(SnapshotCommand),
     /// Register for event notification
@@ -2488,6 +2517,14 @@ impl VmRequest {
             },
             #[cfg(feature = "pci-hotplug")]
             VmRequest::HotPlugNetCommand(ref _net_cmd) => {
+                VmResponse::ErrString("hot plug not supported".to_owned())
+            }
+            #[cfg(feature = "pci-hotplug")]
+            VmRequest::HotPlugBlockCommand(ref _block_cmd) => {
+                VmResponse::ErrString("hot plug not supported".to_owned())
+            }
+            #[cfg(feature = "pci-hotplug")]
+            VmRequest::HotPlugVhostUserBlockCommand(ref _cmd) => {
                 VmResponse::ErrString("hot plug not supported".to_owned())
             }
             VmRequest::Snapshot(SnapshotCommand::Take {

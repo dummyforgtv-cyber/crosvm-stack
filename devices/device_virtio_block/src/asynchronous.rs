@@ -74,6 +74,7 @@ use disk::AsyncDisk;
 use disk::DiskFile;
 use futures::channel::mpsc;
 use futures::channel::oneshot;
+use futures::future::OptionFuture;
 use futures::pin_mut;
 use futures::stream::FuturesUnordered;
 use futures::stream::StreamExt;
@@ -87,6 +88,7 @@ use vm_control::DiskControlResult;
 use vm_memory::GuestMemory;
 use zerocopy::IntoBytes;
 
+use crate::future_slab::FutureSlab;
 use crate::interrupt_coalescer::InterruptCoalescer;
 use crate::sys::*;
 use crate::DiskOption;
@@ -105,6 +107,9 @@ const MAX_WRITE_ZEROES_SEG: u32 = 32;
 // Hard-coded to 64 KiB (in 512-byte sectors) for now,
 // but this should probably be based on cluster size for qcow.
 const DISCARD_SECTOR_ALIGNMENT: u32 = 128;
+// Maximum consecutive queue checks on completion without a kick, so immediate completions cannot
+// starve other tasks on the worker.
+const MAX_PREPOPS: u32 = 16;
 
 #[sorted]
 #[derive(ThisError, Debug)]
@@ -312,14 +317,23 @@ async fn handle_queue(
 ) -> Queue {
     let queue = RefCell::new(queue);
     let irq_coalescer = InterruptCoalescer::new();
-    let mut background_tasks = FuturesUnordered::new();
+    let mut background_tasks = FutureSlab::new(usize::from(queue.borrow().size()));
     let evt_future = futures::future::Either::Left(std::future::ready(Ok(0))).fuse();
     pin_mut!(evt_future);
+    // Set when requests complete so the loop checks for new requests before waiting on a kick.
+    let mut completed = false;
+    let mut prepops = 0;
     loop {
+        // Only ready when requests completed and the prepop budget remains; otherwise terminated
+        // so `select_biased!` skips it and sleeps.
+        let mut prepop: OptionFuture<_> = (completed && prepops < MAX_PREPOPS)
+            .then(|| futures::future::ready(()))
+            .into();
+
         // Wait for the next signal from `evt` and process `background_tasks` in the meantime.
-        // Requests that are ready are finished first and then their batch is ended. The stop
-        // channel is checked before the queue event, so a guest that keeps kicking can't hold off a
-        // stop.
+        // Ready requests finish first, then the batch is completed. `stop_rx` is checked before
+        // `evt_future` so a kicking guest cannot delay stop. `prepop` comes last so a pending kick
+        // is consumed first instead of checking the queue twice.
         //
         // Interrupt the first and last completion. The first wakes the guest so it starts consuming
         // completions, and signalling only the last avoids the cost of a wake for each in the
@@ -330,7 +344,10 @@ async fn handle_queue(
         // io_uring, means we'd submit a new syscall each time (i.e. a race condition on the
         // eventfd).
         futures::select_biased! {
-            _ = background_tasks.next() => continue,
+            _ = background_tasks.next() => {
+                completed = true;
+                continue;
+            }
             _ = irq_coalescer.active() => {
                 irq_coalescer.complete(|| {
                     queue.borrow_mut().trigger_interrupt();
@@ -348,13 +365,19 @@ async fn handle_queue(
             }
             res = evt_future => {
                 evt_future.set(futures::future::Either::Right(evt.next_val()).fuse());
+                prepops = 0;
                 if let Err(e) = res {
                     error!("Failed to read the next queue event: {:#}", e);
                     continue;
                 }
             }
+            _ = prepop => prepops += 1,
         };
-        while let Some(descriptor_chain) = queue.borrow_mut().pop() {
+        completed = false;
+        while !background_tasks.is_full() {
+            let Some(descriptor_chain) = queue.borrow_mut().pop() else {
+                break;
+            };
             background_tasks.push(process_one_chain(
                 &queue,
                 descriptor_chain,
@@ -1952,6 +1975,106 @@ mod tests {
         assert_eq!(data, expected_data);
     }
 
+    /// A completed request makes the worker check for new requests without waiting for a kick.
+    ///
+    /// The test holds the disk lock so the first request can't complete until the rest have been
+    /// added, and never kicks for them. That stands in for a kick that hasn't arrived yet.
+    #[test]
+    fn completion_checks_for_new_requests() {
+        const QUEUE_SIZE: u16 = 16;
+        const NUM_REQUESTS: u16 = 4;
+        const DATA_LEN: u32 = 512;
+
+        let ex = Executor::new().expect("creating an executor failed");
+        let mem = GuestMemory::new(&[(GuestAddress(0), 4 * 1024 * 1024)])
+            .expect("Creating guest memory failed.");
+        for i in 0..NUM_REQUESTS {
+            write_split_chain(&mem, i * 3, &write_read_request(&mem, i, DATA_LEN));
+            mem.write_obj_at_addr(
+                Le16::from(i * 3),
+                GuestAddress(AVAIL_RING + 4 + u64::from(i) * 2),
+            )
+            .unwrap();
+        }
+        // Only the first request is available when the worker starts.
+        mem.write_obj_at_addr(Le16::from(1), GuestAddress(AVAIL_IDX))
+            .unwrap();
+        // Only ask for an interrupt after the last request.
+        mem.write_obj_at_addr(
+            Le16::from(NUM_REQUESTS - 1),
+            GuestAddress(used_event(QUEUE_SIZE)),
+        )
+        .unwrap();
+
+        let kick_evt = Event::new().unwrap();
+        let interrupt = Interrupt::new_for_test();
+        let interrupt_evt = EventAsync::new(
+            interrupt
+                .get_interrupt_evt()
+                .try_clone()
+                .expect("cloning interrupt event failed"),
+            &ex,
+        )
+        .unwrap();
+        // `avail_event` is only written with `VIRTIO_RING_F_EVENT_IDX`.
+        let features = 1 << VIRTIO_RING_F_EVENT_IDX;
+        let queue = activate_queue(&mem, QUEUE_SIZE, features, &kick_evt, interrupt);
+        let disk_state = Rc::new(AsyncRwLock::new(test_disk(&ex, 0x10000)));
+        let mut poll_timer = test_timer(&ex);
+        let mut irq_deadline = test_timer(&ex);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let worker = start_worker(&ex, &disk_state, queue, &kick_evt, stop_rx);
+
+        let test = async {
+            let blocked = disk_state.lock().await;
+
+            let driver = async {
+                // The worker checks the queue when it starts, and `pop` sets `avail_event`.
+                wait_for(&mut poll_timer, "the first request to be popped", || {
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(avail_event(QUEUE_SIZE)))
+                        .unwrap()
+                        .to_native()
+                        == 1
+                })
+                .await;
+
+                // Add the rest without kicking and let the first request complete.
+                mem.write_obj_at_addr(Le16::from(NUM_REQUESTS), GuestAddress(AVAIL_IDX))
+                    .unwrap();
+                drop(blocked);
+
+                wait_for(&mut poll_timer, "all requests to be used", || {
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(USED_IDX))
+                        .unwrap()
+                        .to_native()
+                        == NUM_REQUESTS
+                })
+                .await;
+                wait_for_event(&interrupt_evt, &mut irq_deadline, "the last interrupt").await;
+
+                stop_tx.send(()).unwrap();
+            };
+
+            futures::future::join(worker, driver).await
+        };
+
+        let (queue, ()) = ex.run_until(test).expect("running executor failed");
+        assert_eq!(queue.next_avail_to_process(), NUM_REQUESTS);
+        // The first request completes before the rest are popped; the rest can complete in any
+        // order.
+        let mut used = used_elems(&mem, NUM_REQUESTS);
+        assert_eq!(used[0], (0, DATA_LEN + 1), "first used ring entry is wrong");
+        used[1..].sort();
+        let expected_rest: Vec<_> = (1..NUM_REQUESTS)
+            .map(|i| (u32::from(i * 3), DATA_LEN + 1))
+            .collect();
+        assert_eq!(&used[1..], &expected_rest);
+        assert_eq!(
+            request_statuses(&mem, NUM_REQUESTS, DATA_LEN),
+            vec![VIRTIO_BLK_S_OK; usize::from(NUM_REQUESTS)]
+        );
+    }
+
     /// Completes `num_requests` requests in one batch and returns how many interrupts were sent.
     ///
     /// The requests read zero bytes, so they all complete the first time they're polled.
@@ -2082,6 +2205,245 @@ mod tests {
             EventWaitResult::Signaled,
             "no interrupt after the last request"
         );
+    }
+
+    /// Requests on a packed queue complete, including one that wraps around the end of the ring.
+    #[test]
+    fn packed_queue() {
+        // Not exported by `devices`.
+        const VIRTQ_DESC_F_AVAIL: u16 = 1 << 7;
+        const VIRTQ_DESC_F_USED: u16 = 1 << 15;
+        const RING_EVENT_FLAGS_DESC: u16 = 0x2;
+        // A packed queue's device area holds the device event suppression structure.
+        const DEVICE_EVENT: u64 = USED_RING;
+
+        // Four requests of three descriptors each go around an eight entry ring one and a half
+        // times.
+        const QUEUE_SIZE: u16 = 8;
+        const NUM_REQUESTS: u16 = 4;
+        const DATA_LEN: u32 = 512;
+
+        let ex = Executor::new().expect("creating an executor failed");
+        let mem = GuestMemory::new(&[(GuestAddress(0), 4 * 1024 * 1024)])
+            .expect("Creating guest memory failed.");
+
+        // Adds request `i` starting at descriptor `pos`, counting from the start of the first
+        // lap. The avail and used flags flip each time the ring wraps.
+        let add_request = |i: u16, pos: u16| {
+            let bufs = write_read_request(&mem, i, DATA_LEN);
+            for (j, RequestBuf { addr, len, flags }) in bufs.into_iter().enumerate() {
+                let n = pos + j as u16;
+                let avail = if n < QUEUE_SIZE {
+                    VIRTQ_DESC_F_AVAIL
+                } else {
+                    VIRTQ_DESC_F_USED
+                };
+                let desc = DESC_TABLE + u64::from(n % QUEUE_SIZE) * 16;
+                mem.write_obj_at_addr(Le64::from(addr), GuestAddress(desc))
+                    .expect("writing descriptor failed");
+                mem.write_obj_at_addr(Le32::from(len), GuestAddress(desc + 8))
+                    .expect("writing descriptor failed");
+                mem.write_obj_at_addr(Le16::from(i), GuestAddress(desc + 12))
+                    .expect("writing descriptor failed");
+                mem.write_obj_at_addr(Le16::from(flags | avail), GuestAddress(desc + 14))
+                    .expect("writing descriptor failed");
+            }
+        };
+        // Returns the id and length of the used element at descriptor `pos`, or `None` if the
+        // device hasn't written it yet.
+        let used_elem = |pos: u16, first_lap: bool| -> Option<(u16, u32)> {
+            let desc = DESC_TABLE + u64::from(pos) * 16;
+            let used_flags = if first_lap {
+                VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_USED
+            } else {
+                0
+            };
+            let flags = mem
+                .read_obj_from_addr::<Le16>(GuestAddress(desc + 14))
+                .unwrap()
+                .to_native();
+            if flags & (VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_USED) != used_flags {
+                return None;
+            }
+            let len = mem
+                .read_obj_from_addr::<Le32>(GuestAddress(desc + 8))
+                .unwrap()
+                .to_native();
+            let id = mem
+                .read_obj_from_addr::<Le16>(GuestAddress(desc + 12))
+                .unwrap()
+                .to_native();
+            Some((id, len))
+        };
+
+        add_request(0, 0);
+        add_request(1, 3);
+
+        let kick_evt = Event::new().unwrap();
+        let call_evt = Event::new().unwrap();
+        let notifications = EventAsync::new(
+            call_evt.try_clone().expect("cloning call event failed"),
+            &ex,
+        )
+        .unwrap();
+        let interrupt = Interrupt::new_vhost_user(call_evt, Box::new(|| {}));
+        let features = (1 << VIRTIO_F_RING_PACKED) | (1 << VIRTIO_RING_F_EVENT_IDX);
+        let queue = activate_queue(&mem, QUEUE_SIZE, features, &kick_evt, interrupt);
+        let disk_state = Rc::new(AsyncRwLock::new(test_disk(&ex, 0x10000)));
+        let mut poll_timer = test_timer(&ex);
+        let mut irq_deadline = test_timer(&ex);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let worker = start_worker(&ex, &disk_state, queue, &kick_evt, stop_rx);
+
+        let test = async {
+            let driver = async {
+                // The worker checks the queue when it starts. Chains use three descriptors, so the
+                // used elements are written at 0 and 3 in whichever order the requests complete.
+                wait_for(&mut poll_timer, "the first two requests to be used", || {
+                    used_elem(0, true).is_some() && used_elem(3, true).is_some()
+                })
+                .await;
+                let mut ids = [used_elem(0, true).unwrap(), used_elem(3, true).unwrap()];
+                ids.sort();
+                assert_eq!(ids, [(0, DATA_LEN + 1), (1, DATA_LEN + 1)]);
+                // Kick when descriptor 6 of the first lap is made available.
+                assert_eq!(
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(DEVICE_EVENT))
+                        .unwrap()
+                        .to_native(),
+                    6 | 1 << 15
+                );
+                assert_eq!(
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(DEVICE_EVENT + 2))
+                        .unwrap()
+                        .to_native(),
+                    RING_EVENT_FLAGS_DESC
+                );
+                wait_for_event(&notifications, &mut irq_deadline, "the first interrupt").await;
+
+                // Request 2 wraps around the end of the ring and request 3 is in the second lap.
+                add_request(2, 6);
+                add_request(3, 9);
+                kick_evt.signal().unwrap();
+
+                wait_for(&mut poll_timer, "the last two requests to be used", || {
+                    used_elem(6, true).is_some() && used_elem(1, false).is_some()
+                })
+                .await;
+                let mut ids = [used_elem(6, true).unwrap(), used_elem(1, false).unwrap()];
+                ids.sort();
+                assert_eq!(ids, [(2, DATA_LEN + 1), (3, DATA_LEN + 1)]);
+                // Kick when descriptor 4 of the second lap is made available.
+                assert_eq!(
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(DEVICE_EVENT))
+                        .unwrap()
+                        .to_native(),
+                    4
+                );
+                assert_eq!(
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(DEVICE_EVENT + 2))
+                        .unwrap()
+                        .to_native(),
+                    RING_EVENT_FLAGS_DESC
+                );
+                wait_for_event(&notifications, &mut irq_deadline, "the last interrupt").await;
+
+                stop_tx.send(()).unwrap();
+            };
+
+            futures::future::join(worker, driver).await
+        };
+
+        let (queue, ()) = ex.run_until(test).expect("running executor failed");
+        assert_eq!(queue.next_avail_to_process(), NUM_REQUESTS * 3 % QUEUE_SIZE);
+        for i in 0..NUM_REQUESTS {
+            assert_eq!(
+                mem.read_obj_from_addr::<u8>(GuestAddress(status_addr(i, DATA_LEN)))
+                    .unwrap(),
+                VIRTIO_BLK_S_OK,
+                "request {i} failed"
+            );
+        }
+    }
+
+    /// The worker doesn't have more requests in flight than the queue has entries, even if the
+    /// driver makes more available by reusing descriptors.
+    #[test]
+    fn requests_in_flight_limited_to_queue_size() {
+        const QUEUE_SIZE: u16 = 16;
+        // Two descriptors each, so this many requests fill the descriptor table.
+        const NUM_CHAINS: u16 = QUEUE_SIZE / 2;
+        // Three times what the queue can hold, reusing the chains.
+        const NUM_REQUESTS: u16 = QUEUE_SIZE * 3;
+
+        let ex = Executor::new().expect("creating an executor failed");
+        let mem = GuestMemory::new(&[(GuestAddress(0), 4 * 1024 * 1024)])
+            .expect("Creating guest memory failed.");
+        for i in 0..NUM_CHAINS {
+            write_split_chain(&mem, i * 2, &write_read_request(&mem, i, 0));
+        }
+        // Every entry of the avail ring points at one of the chains, and `idx` is set as if the
+        // ring had wrapped twice more.
+        for slot in 0..QUEUE_SIZE {
+            mem.write_obj_at_addr(
+                Le16::from(slot % NUM_CHAINS * 2),
+                GuestAddress(avail_ring_entry(slot)),
+            )
+            .unwrap();
+        }
+        mem.write_obj_at_addr(Le16::from(NUM_REQUESTS), GuestAddress(AVAIL_IDX))
+            .unwrap();
+
+        let kick_evt = Event::new().unwrap();
+        // `avail_event` shows how far the worker has popped.
+        let features = 1 << VIRTIO_RING_F_EVENT_IDX;
+        let queue = activate_queue(
+            &mem,
+            QUEUE_SIZE,
+            features,
+            &kick_evt,
+            Interrupt::new_for_test(),
+        );
+        let disk_state = Rc::new(AsyncRwLock::new(test_disk(&ex, 0x10000)));
+        let mut poll_timer = test_timer(&ex);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let worker = start_worker(&ex, &disk_state, queue, &kick_evt, stop_rx);
+
+        let test = async {
+            // Keeps the requests in flight until the test has checked how many were popped.
+            let blocked = disk_state.lock().await;
+
+            let driver = async {
+                // The worker checks the queue when it starts.
+                wait_for(&mut poll_timer, "requests to be popped", || {
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(avail_event(QUEUE_SIZE)))
+                        .unwrap()
+                        .to_native()
+                        != 0
+                })
+                .await;
+                assert_eq!(
+                    mem.read_obj_from_addr::<Le16>(GuestAddress(avail_event(QUEUE_SIZE)))
+                        .unwrap()
+                        .to_native(),
+                    QUEUE_SIZE
+                );
+
+                // The rest are popped as the first ones complete.
+                drop(blocked);
+                wait_for(&mut poll_timer, "all requests to be used", || {
+                    used_idx(&mem) == NUM_REQUESTS
+                })
+                .await;
+
+                stop_tx.send(()).unwrap();
+            };
+
+            futures::future::join(worker, driver).await
+        };
+
+        let (queue, ()) = ex.run_until(test).expect("running executor failed");
+        assert_eq!(queue.next_avail_to_process(), NUM_REQUESTS);
     }
 
     #[test]

@@ -167,6 +167,10 @@ pub enum CrossPlatformCommands {
     Vfio(VfioCrosvmCommand),
     #[cfg(feature = "pci-hotplug")]
     VirtioNet(VirtioNetCommand),
+    #[cfg(feature = "pci-hotplug")]
+    VirtioBlock(VirtioBlockCommand),
+    #[cfg(feature = "pci-hotplug")]
+    VhostUserBlock(VhostUserBlockCommand),
     Snapshot(SnapshotCommand),
 }
 
@@ -562,6 +566,95 @@ pub struct VirtioNetRemoveSubCommand {
 pub struct VirtioNetCommand {
     #[argh(subcommand)]
     pub command: VirtioNetSubCommand,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand)]
+pub enum VirtioBlockSubCommand {
+    Add(VirtioBlockAddSubCommand),
+    Remove(VirtioBlockRemoveSubCommand),
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "add")]
+/// Add a block device by disk image path.
+pub struct VirtioBlockAddSubCommand {
+    #[argh(positional)]
+    /// path to the disk image
+    pub path: String,
+    #[argh(switch)]
+    /// make the device read-only
+    pub read_only: bool,
+    #[argh(positional, arg_name = "VM_SOCKET")]
+    /// VM Socket path
+    pub socket_path: String,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "remove")]
+/// Remove block device by bus number.
+pub struct VirtioBlockRemoveSubCommand {
+    #[argh(positional)]
+    /// bus number for device to remove
+    pub bus: u8,
+    #[argh(positional, arg_name = "VM_SOCKET")]
+    /// VM socket path
+    pub socket_path: String,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "virtio-block")]
+/// add block device as virtio into guest.
+pub struct VirtioBlockCommand {
+    #[argh(subcommand)]
+    pub command: VirtioBlockSubCommand,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand)]
+pub enum VhostUserBlockSubCommand {
+    Add(VhostUserBlockAddSubCommand),
+    Remove(VhostUserBlockRemoveSubCommand),
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "add")]
+/// Add a vhost-user-block device by backend socket path.
+pub struct VhostUserBlockAddSubCommand {
+    #[argh(positional)]
+    /// path to the vhost-user backend socket
+    pub socket_path: String,
+    #[argh(positional, arg_name = "VM_SOCKET")]
+    /// VM Socket path
+    pub vm_socket_path: String,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "remove")]
+/// Remove vhost-user-block device by bus number.
+pub struct VhostUserBlockRemoveSubCommand {
+    #[argh(positional)]
+    /// bus number for device to remove
+    pub bus: u8,
+    #[argh(positional, arg_name = "VM_SOCKET")]
+    /// VM socket path
+    pub vm_socket_path: String,
+}
+
+#[cfg(feature = "pci-hotplug")]
+#[derive(FromArgs)]
+#[argh(subcommand, name = "vhost-user-block")]
+/// add vhost-user-block device into guest.
+pub struct VhostUserBlockCommand {
+    #[argh(subcommand)]
+    pub command: VhostUserBlockSubCommand,
 }
 
 #[derive(FromArgs)]
@@ -1618,6 +1711,12 @@ pub struct RunCommand {
     #[argh(option, arg_name = "pci_low_mmio_start")]
     /// the pci mmio start address below 4G
     pub pci_start: Option<u64>,
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(feature = "pci-hotplug")]
+    #[argh(option, arg_name = "pcie_switch_hotplug_ports")]
+    /// number of PCIe switch downstream ports with hotplug support (default: 0)
+    pub pcie_switch_hotplug_ports: Option<u8>,
 
     #[argh(switch)]
     /// enable per-VM core scheduling intead of the default one (per-vCPU core scheduing) by
@@ -3380,6 +3479,7 @@ impl TryFrom<RunCommand> for super::config::Config {
         #[cfg(feature = "pci-hotplug")]
         {
             cfg.pci_hotplug_slots = cmd.pci_hotplug_slots;
+            cfg.pcie_switch_hotplug_ports = cmd.pcie_switch_hotplug_ports;
         }
 
         cfg.vhost_user = cmd.vhost_user;

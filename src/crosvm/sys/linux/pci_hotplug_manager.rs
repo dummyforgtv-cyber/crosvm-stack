@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::bail;
@@ -45,6 +46,10 @@ use crate::crosvm::sys::linux::PermissiveJailWarden;
 use crate::Config;
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How long to wait for the guest to acknowledge a device unplug before falling back to surprise
+/// removal.
+const GUEST_UNPLUG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// PciHotPlugManager manages hotplug ports, and handles PCI device hot plug and hot removal.
 pub struct PciHotPlugManager {
@@ -132,6 +137,8 @@ enum WorkerCommand {
     SignalHotPlug(SignalHotPlugCommand),
     /// Signals hot unplug on port. Changes an occupied port to empty.
     SignalHotUnplug(PciAddress),
+    /// Wait for unplug completion with a timeout. Returns UnplugCompleted or UnplugTimedOut.
+    WaitUnplugComplete(PciAddress, Duration),
 }
 
 #[derive(Clone)]
@@ -247,6 +254,10 @@ enum WorkerResponse {
     SignalOk,
     /// Command fail because it is not valid.
     InvalidCommand(Error),
+    /// Unplug completed: guest acknowledged the removal.
+    UnplugCompleted,
+    /// Unplug timed out: guest did not acknowledge within the timeout.
+    UnplugTimedOut,
 }
 
 impl PartialEq for WorkerResponse {
@@ -255,6 +266,8 @@ impl PartialEq for WorkerResponse {
             (Self::GetEmptyPortOk(l0), Self::GetEmptyPortOk(r0)) => l0 == r0,
             (Self::GetPortStateOk(l0), Self::GetPortStateOk(r0)) => l0 == r0,
             (Self::InvalidCommand(_), Self::InvalidCommand(_)) => true,
+            (Self::UnplugCompleted, Self::UnplugCompleted) => true,
+            (Self::UnplugTimedOut, Self::UnplugTimedOut) => true,
             _ => core::mem::discriminant(self) == core::mem::discriminant(other),
         }
     }
@@ -340,6 +353,7 @@ impl PciHotPlugWorker {
                             .event_map
                             .remove(&descriptor)
                             .context("Cannot find event")?;
+                        event.wait()?;
                         self.wait_ctx.delete(&event)?;
                         self.handle_unplug_complete(pci_address)?;
                     }
@@ -354,7 +368,8 @@ impl PciHotPlugWorker {
     }
 
     fn handle_manager_command(&mut self) -> Result<()> {
-        let response = match self.command_receiver.recv()? {
+        let command = self.command_receiver.recv()?;
+        let response = match command {
             WorkerCommand::AddPort(pci_address, port) => self.handle_add_port(pci_address, port),
             WorkerCommand::GetPortState(pci_address) => self.handle_get_port_state(pci_address),
             WorkerCommand::GetEmptyPort => self.handle_get_empty_port(),
@@ -362,6 +377,11 @@ impl PciHotPlugWorker {
                 self.handle_plug_request(hotplug_command)
             }
             WorkerCommand::SignalHotUnplug(pci_address) => self.handle_unplug_request(pci_address),
+            WorkerCommand::WaitUnplugComplete(pci_address, timeout) => {
+                // Send response immediately, then wait in a blocking fashion.
+                // We handle WaitUnplugComplete specially: send response after waiting.
+                return self.handle_wait_unplug_complete(pci_address, timeout);
+            }
         }?;
         Ok(self.response_sender.send(response)?)
     }
@@ -600,6 +620,86 @@ impl PciHotPlugWorker {
             })
             .context("PciHotPlugWorker is in invalid state")
     }
+
+    /// Waits for unplug completion by processing events from the WaitContext until the port
+    /// transitions to Empty state or the timeout expires.
+    fn handle_wait_unplug_complete(
+        &mut self,
+        pci_address: PciAddress,
+        timeout: Duration,
+    ) -> Result<()> {
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Check if port already transitioned to Empty.
+            match self.get_port_state(pci_address) {
+                Ok(PortState::Empty(0)) => {
+                    return Ok(self.response_sender.send(WorkerResponse::UnplugCompleted)?);
+                }
+                Ok(PortState::Empty(_)) | Ok(PortState::EmptyNotReady) => {
+                    // Port is transitioning, keep waiting.
+                }
+                Ok(PortState::Occupied(_)) | Ok(PortState::OccupiedNotReady) => {
+                    // Still occupied, keep waiting.
+                }
+                Err(_) => {
+                    return Ok(self.response_sender.send(WorkerResponse::UnplugTimedOut)?);
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(self.response_sender.send(WorkerResponse::UnplugTimedOut)?);
+            }
+
+            // Process events with a timeout.
+            let poll_duration = remaining.min(Duration::from_millis(100));
+            if let Ok(events) = self.wait_ctx.wait_timeout(poll_duration) {
+                for triggered_event in events.iter().filter(|e| e.is_readable) {
+                    match triggered_event.token {
+                        Token::ManagerCommand => {
+                            // Don't process other commands while waiting — just drain the event.
+                            self.manager_evt.wait()?;
+                        }
+                        Token::PortReady(descriptor) => {
+                            let (event, addr) = self
+                                .event_map
+                                .remove(&descriptor)
+                                .context("Cannot find event")?;
+                            event.wait()?;
+                            self.wait_ctx.delete(&event)?;
+                            self.handle_port_ready(addr)?;
+                        }
+                        Token::PlugComplete(descriptor) => {
+                            let (event, addr) = self
+                                .event_map
+                                .remove(&descriptor)
+                                .context("Cannot find event")?;
+                            event.wait()?;
+                            self.wait_ctx.delete(&event)?;
+                            self.handle_plug_complete(addr)?;
+                        }
+                        Token::UnplugComplete(descriptor) => {
+                            let (event, addr) = self
+                                .event_map
+                                .remove(&descriptor)
+                                .context("Cannot find event")?;
+                            event.wait()?;
+                            self.wait_ctx.delete(&event)?;
+                            self.handle_unplug_complete(addr)?;
+                        }
+                        Token::Kill => {
+                            // If killed during wait, still respond.
+                            return Ok(self
+                                .response_sender
+                                .send(WorkerResponse::UnplugTimedOut)?);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// PortState indicates the state of the port.
@@ -755,11 +855,6 @@ impl PciHotPlugManager {
         let pci_address = port_lock
             .get_address()
             .context("Hotplug bus PCI address missing")?;
-        // Reject hotplug buses not on rootbus, since otherwise the order of enumeration depends on
-        // the topology of PCI.
-        if pci_address.bus != 0 {
-            bail!("hotplug port on non-root bus not supported");
-        }
         let downstream_bus = port_lock
             .get_secondary_bus_number()
             .context("cannot get downstream bus")?;
@@ -808,70 +903,93 @@ impl PciHotPlugManager {
             WorkerResponse::InvalidCommand(e) => Err(e),
             r => bail!("Unexpected response from worker: {:?}", &r),
         }?;
+        let jail_warden = &self.jail_warden;
         let port_stub = self
             .port_stubs
             .get_mut(&pci_address)
             .context("Cannot find port")?;
         let downstream_bus = port_stub.downstream_bus;
+        let mut allocated_addresses: Vec<PciAddress> = Vec::new();
         let mut devices = Vec::new();
-        for (func_num, mut resource_carrier) in resource_carriers.into_iter().enumerate() {
-            let device_address = PciAddress::new(0, downstream_bus as u32, 0, func_num as u32)?;
-            let hotplug_key = HotPlugKey::GuestDevice {
-                guest_addr: device_address,
-            };
-            resource_carrier.allocate_address(device_address, resources)?;
-            let irq_evt = IrqLevelEvent::new()?;
-            let (pin, irq_num) = match downstream_bus % 4 {
-                0 => (PciInterruptPin::IntA, 0),
-                1 => (PciInterruptPin::IntB, 1),
-                2 => (PciInterruptPin::IntC, 2),
-                _ => (PciInterruptPin::IntD, 3),
-            };
-            resource_carrier.assign_irq(irq_evt.try_clone()?, pin, irq_num);
-            let (proxy_device, pid) = self
-                .jail_warden
-                .make_proxy_device(resource_carrier)
-                .context("make proxy device")?;
-            let device_id = proxy_device.lock().device_id();
-            let device_name = proxy_device.lock().debug_label();
-            linux.irq_chip.register_level_irq_event(
-                irq_num,
-                &irq_evt,
-                IrqEventSource {
-                    device_id,
-                    queue_id: 0,
-                    device_name: device_name.clone(),
-                },
-            )?;
-            let pid: u32 = pid.try_into().context("fork fail")?;
-            if pid > 0 {
-                linux.pid_debug_label_map.insert(pid, device_name);
+        let setup_result = (|| -> Result<()> {
+            for (func_num, mut resource_carrier) in resource_carriers.into_iter().enumerate() {
+                let device_address = PciAddress::new(0, downstream_bus as u32, 0, func_num as u32)?;
+                let hotplug_key = HotPlugKey::GuestDevice {
+                    guest_addr: device_address,
+                };
+                resource_carrier.allocate_address(device_address, resources)?;
+                allocated_addresses.push(device_address);
+                let irq_evt = IrqLevelEvent::new()?;
+                let (pin, irq_num) = match downstream_bus % 4 {
+                    0 => (PciInterruptPin::IntA, 0),
+                    1 => (PciInterruptPin::IntB, 1),
+                    2 => (PciInterruptPin::IntC, 2),
+                    _ => (PciInterruptPin::IntD, 3),
+                };
+                resource_carrier.assign_irq(irq_evt.try_clone()?, pin, irq_num);
+                let (proxy_device, pid) = jail_warden
+                    .make_proxy_device(resource_carrier)
+                    .context("make proxy device")?;
+                let device_id = proxy_device.lock().device_id();
+                let device_name = proxy_device.lock().debug_label();
+                linux.irq_chip.register_level_irq_event(
+                    irq_num,
+                    &irq_evt,
+                    IrqEventSource {
+                        device_id,
+                        queue_id: 0,
+                        device_name: device_name.clone(),
+                    },
+                )?;
+                port_stub
+                    .devices
+                    .insert(device_address, RecoverableResource { irq_num, irq_evt });
+                let pid: u32 = pid.try_into().context("fork fail")?;
+                if pid > 0 {
+                    linux.pid_debug_label_map.insert(pid, device_name);
+                }
+                devices.push(GuestDeviceStub {
+                    pci_addr: device_address,
+                    key: hotplug_key,
+                    device: proxy_device,
+                });
             }
-            devices.push(GuestDeviceStub {
-                pci_addr: device_address,
-                key: hotplug_key,
-                device: proxy_device,
-            });
-            port_stub
-                .devices
-                .insert(device_address, RecoverableResource { irq_num, irq_evt });
+            Ok(())
+        })();
+        if let Err(e) = setup_result {
+            cleanup_hotplug_resources(&allocated_addresses, port_stub, resources, linux);
+            return Err(e);
         }
         // Ask worker to schedule hotplug signal.
-        match worker_client.send_worker_command(WorkerCommand::SignalHotPlug(
-            SignalHotPlugCommand::new(pci_address, devices)?,
-        ))? {
-            WorkerResponse::SignalOk => Ok(downstream_bus),
-            WorkerResponse::InvalidCommand(e) => Err(e),
-            r => bail!("Unexpected response from worker: {:?}", &r),
+        let signal_result = (|| -> Result<u8> {
+            match worker_client.send_worker_command(WorkerCommand::SignalHotPlug(
+                SignalHotPlugCommand::new(pci_address, devices)?,
+            ))? {
+                WorkerResponse::SignalOk => Ok(downstream_bus),
+                WorkerResponse::InvalidCommand(e) => Err(e),
+                r => bail!("Unexpected response from worker: {:?}", &r),
+            }
+        })();
+        if signal_result.is_err() {
+            cleanup_hotplug_resources(&allocated_addresses, port_stub, resources, linux);
         }
+        signal_result
     }
 
     /// Removes all hotplugged devices on the hotplug bus.
+    ///
+    /// Attempts guest-cooperative removal: signals the guest and waits up to
+    /// [`GUEST_UNPLUG_TIMEOUT`] for acknowledgment. If the guest doesn't respond within the
+    /// timeout, proceeds with surprise removal as fallback.
+    ///
+    /// NOTE: This method blocks the calling thread (and thus the VM control loop) for up to
+    /// [`GUEST_UNPLUG_TIMEOUT`] while waiting for the guest. During this time no other
+    /// `VmRequest` can be processed. VCPUs continue running unaffected.
     pub fn remove_hotplug_device(
         &mut self,
         bus: u8,
         linux: &mut RunnableLinuxVm,
-        resources: &mut SystemAllocator,
+        resources: &Mutex<SystemAllocator>,
     ) -> Result<()> {
         let worker_client = self
             .worker_client
@@ -891,8 +1009,7 @@ impl PciHotPlugManager {
             }
             wr => bail!("Unexpected response from worker: {:?}", &wr),
         };
-        // Performs a surprise removal. That is, not waiting for hot removal completion before
-        // deleting the resources.
+        // Signal unplug to the guest.
         match worker_client.send_worker_command(WorkerCommand::SignalHotUnplug(*pci_address))? {
             WorkerResponse::SignalOk => {}
             WorkerResponse::InvalidCommand(e) => {
@@ -900,14 +1017,34 @@ impl PciHotPlugManager {
             }
             wr => bail!("Unexpected response from worker: {:?}", &wr),
         }
-        // Remove all devices on the hotplug bus.
+        // Wait for guest to acknowledge the unplug (cooperative removal with 5s timeout).
+        // Do NOT hold the `resources` mutex while waiting: the guest may still be configuring or
+        // tearing down MSI-X / ioeventfds via irq_handler_thread / vm_memory_handler_thread, which
+        // need to lock `sys_allocator`.
+        let unplug_timeout = GUEST_UNPLUG_TIMEOUT;
+        match worker_client.send_worker_command(WorkerCommand::WaitUnplugComplete(
+            *pci_address,
+            unplug_timeout,
+        ))? {
+            WorkerResponse::UnplugCompleted => {
+                log::info!("Guest acknowledged unplug on bus {}", bus);
+            }
+            WorkerResponse::UnplugTimedOut => {
+                log::warn!(
+                    "Guest did not acknowledge unplug on bus {} within timeout, \
+                     proceeding with surprise removal",
+                    bus
+                );
+            }
+            wr => bail!("Unexpected response from worker: {:?}", &wr),
+        }
+        // Release all devices on the hotplug bus.
+        let mut resources = resources.lock();
         let port_stub = self
             .port_stubs
             .get_mut(pci_address)
             .with_context(|| format!("Port {} is not known", &bus))?;
         for (downstream_address, recoverable_resource) in port_stub.devices.drain() {
-            // port_stub.port does not have remove_hotplug_device method, as devices are removed
-            // when hot_unplug is called.
             resources.release_pci(downstream_address);
             linux.irq_chip.unregister_level_irq_event(
                 recoverable_resource.irq_num,
@@ -915,6 +1052,27 @@ impl PciHotPlugManager {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Releases PCI addresses and unregisters IRQ events that were set up during a failed hotplug
+/// attempt. This is a free function to avoid borrow conflicts with `PciHotPlugManager` fields.
+fn cleanup_hotplug_resources(
+    allocated_addresses: &[PciAddress],
+    port_stub: &mut PortManagerStub,
+    resources: &mut SystemAllocator,
+    linux: &mut RunnableLinuxVm,
+) {
+    for addr in allocated_addresses {
+        resources.release_pci(*addr);
+        if let Some(recoverable) = port_stub.devices.remove(addr) {
+            if let Err(e) = linux
+                .irq_chip
+                .unregister_level_irq_event(recoverable.irq_num, &recoverable.irq_evt)
+            {
+                error!("Failed to unregister IRQ during hotplug cleanup: {:#}", e);
+            }
+        }
     }
 }
 
@@ -1396,5 +1554,332 @@ mod tests {
                 == WorkerResponse::GetPortStateOk(PortState::Occupied(0)),
             Duration::from_millis(500)
         ));
+    }
+
+    #[test]
+    fn worker_signal_hot_plug_on_occupied_port() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let upstream_addr = PciAddress {
+            bus: 0,
+            dev: 3,
+            func: 0,
+        };
+        let bus = 5;
+        let downstream_addr = PciAddress {
+            bus,
+            dev: 0,
+            func: 0,
+        };
+        let hotplug_key = HotPlugKey::GuestDevice {
+            guest_addr: downstream_addr,
+        };
+        let device = GuestDeviceStub {
+            pci_addr: downstream_addr,
+            key: hotplug_key,
+            device: Arc::new(Mutex::new(MockDevice::new())),
+        };
+        let hotplug_command = SignalHotPlugCommand::new(upstream_addr, [device].to_vec()).unwrap();
+        let port = new_port(bus);
+
+        // Add and ready the port.
+        assert_eq!(
+            WorkerResponse::AddPortOk,
+            client
+                .send_worker_command(WorkerCommand::AddPort(
+                    upstream_addr,
+                    PortWorkerStub::new(port.clone(), bus).unwrap()
+                ))
+                .unwrap()
+        );
+        port.lock().signal_ready();
+        assert!(poll_until_with_timeout(
+            || client
+                .send_worker_command(WorkerCommand::GetPortState(upstream_addr))
+                .unwrap()
+                == WorkerResponse::GetPortStateOk(PortState::Empty(0)),
+            Duration::from_millis(500)
+        ));
+
+        // Plug a device.
+        assert_eq!(
+            WorkerResponse::SignalOk,
+            client
+                .send_worker_command(WorkerCommand::SignalHotPlug(hotplug_command.clone()))
+                .unwrap()
+        );
+
+        // Try to plug again on the same (now occupied) port.
+        let device2 = GuestDeviceStub {
+            pci_addr: PciAddress {
+                bus,
+                dev: 0,
+                func: 1,
+            },
+            key: HotPlugKey::GuestDevice {
+                guest_addr: PciAddress {
+                    bus,
+                    dev: 0,
+                    func: 1,
+                },
+            },
+            device: Arc::new(Mutex::new(MockDevice::new())),
+        };
+        let hotplug_command2 =
+            SignalHotPlugCommand::new(upstream_addr, [device2].to_vec()).unwrap();
+        let response = client
+            .send_worker_command(WorkerCommand::SignalHotPlug(hotplug_command2))
+            .unwrap();
+        assert!(
+            matches!(response, WorkerResponse::InvalidCommand(_)),
+            "Expected InvalidCommand for plug on occupied port, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn worker_signal_hot_unplug_on_empty_port() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let upstream_addr = PciAddress {
+            bus: 0,
+            dev: 3,
+            func: 1,
+        };
+        let bus = 6;
+        let port = new_port(bus);
+
+        // Add and ready the port.
+        assert_eq!(
+            WorkerResponse::AddPortOk,
+            client
+                .send_worker_command(WorkerCommand::AddPort(
+                    upstream_addr,
+                    PortWorkerStub::new(port.clone(), bus).unwrap()
+                ))
+                .unwrap()
+        );
+        port.lock().signal_ready();
+        assert!(poll_until_with_timeout(
+            || client
+                .send_worker_command(WorkerCommand::GetPortState(upstream_addr))
+                .unwrap()
+                == WorkerResponse::GetPortStateOk(PortState::Empty(0)),
+            Duration::from_millis(500)
+        ));
+
+        // Try to unplug from an empty port.
+        let response = client
+            .send_worker_command(WorkerCommand::SignalHotUnplug(upstream_addr))
+            .unwrap();
+        assert!(
+            matches!(response, WorkerResponse::InvalidCommand(_)),
+            "Expected InvalidCommand for unplug from empty port, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn worker_add_port_with_conflicting_address() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let upstream_addr = PciAddress {
+            bus: 0,
+            dev: 4,
+            func: 0,
+        };
+        let bus = 7;
+        let port1 = new_port(bus);
+        let port2 = new_port(bus + 1);
+
+        // Add first port.
+        assert_eq!(
+            WorkerResponse::AddPortOk,
+            client
+                .send_worker_command(WorkerCommand::AddPort(
+                    upstream_addr,
+                    PortWorkerStub::new(port1, bus).unwrap()
+                ))
+                .unwrap()
+        );
+
+        // Add second port at the same upstream address.
+        let response = client
+            .send_worker_command(WorkerCommand::AddPort(
+                upstream_addr,
+                PortWorkerStub::new(port2, bus + 1).unwrap(),
+            ))
+            .unwrap();
+        assert!(
+            matches!(response, WorkerResponse::InvalidCommand(_)),
+            "Expected InvalidCommand for conflicting address, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn worker_get_port_state_unknown_address() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let unknown_addr = PciAddress {
+            bus: 0,
+            dev: 5,
+            func: 0,
+        };
+
+        // Query state of a port that was never added.
+        let response = client
+            .send_worker_command(WorkerCommand::GetPortState(unknown_addr))
+            .unwrap();
+        assert!(
+            matches!(response, WorkerResponse::InvalidCommand(_)),
+            "Expected InvalidCommand for unknown port, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn worker_get_empty_port_no_ports() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+
+        // Query empty port when no ports have been added.
+        let response = client
+            .send_worker_command(WorkerCommand::GetEmptyPort)
+            .unwrap();
+        assert!(
+            matches!(response, WorkerResponse::InvalidCommand(_)),
+            "Expected InvalidCommand when no ports exist, got {response:?}"
+        );
+    }
+
+    /// Drives a port through AddPort + signal_ready + plug-and-ack so it lands in Occupied(0).
+    fn plug_and_ack(
+        client: &WorkerClient,
+        upstream_addr: PciAddress,
+        bus: u8,
+    ) -> Arc<Mutex<MockPort>> {
+        let port = new_port(bus);
+        let downstream_addr = PciAddress {
+            bus,
+            dev: 0,
+            func: 0,
+        };
+        let hotplug_key = HotPlugKey::GuestDevice {
+            guest_addr: downstream_addr,
+        };
+        let device = GuestDeviceStub {
+            pci_addr: downstream_addr,
+            key: hotplug_key,
+            device: Arc::new(Mutex::new(MockDevice::new())),
+        };
+        let hotplug_command = SignalHotPlugCommand::new(upstream_addr, [device].to_vec()).unwrap();
+
+        assert_eq!(
+            WorkerResponse::AddPortOk,
+            client
+                .send_worker_command(WorkerCommand::AddPort(
+                    upstream_addr,
+                    PortWorkerStub::new(port.clone(), bus).unwrap()
+                ))
+                .unwrap()
+        );
+        port.lock().signal_ready();
+        assert!(poll_until_with_timeout(
+            || client
+                .send_worker_command(WorkerCommand::GetPortState(upstream_addr))
+                .unwrap()
+                == WorkerResponse::GetPortStateOk(PortState::Empty(0)),
+            Duration::from_millis(500)
+        ));
+        assert_eq!(
+            WorkerResponse::SignalOk,
+            client
+                .send_worker_command(WorkerCommand::SignalHotPlug(hotplug_command))
+                .unwrap()
+        );
+        // Occupied(1) → Occupied(0) after guest acks the plug.
+        assert!(poll_until_with_timeout(
+            || client
+                .send_worker_command(WorkerCommand::GetPortState(upstream_addr))
+                .unwrap()
+                == WorkerResponse::GetPortStateOk(PortState::Occupied(1)),
+            Duration::from_millis(500)
+        ));
+        port.lock().signal_cc();
+        assert!(poll_until_with_timeout(
+            || client
+                .send_worker_command(WorkerCommand::GetPortState(upstream_addr))
+                .unwrap()
+                == WorkerResponse::GetPortStateOk(PortState::Occupied(0)),
+            Duration::from_millis(500)
+        ));
+        port
+    }
+
+    // Covers cooperative-unplug happy path: guest acks within the timeout.
+    #[test]
+    fn worker_wait_unplug_complete_guest_acks() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let upstream_addr = PciAddress {
+            bus: 0,
+            dev: 6,
+            func: 0,
+        };
+        let bus = 30;
+        let port = plug_and_ack(&client, upstream_addr, bus);
+
+        assert_eq!(
+            WorkerResponse::SignalOk,
+            client
+                .send_worker_command(WorkerCommand::SignalHotUnplug(upstream_addr))
+                .unwrap()
+        );
+
+        // Spawn a thread that acks the unplug after a brief delay, simulating the guest.
+        let port_for_ack = port.clone();
+        let ack_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            port_for_ack.lock().signal_cc();
+        });
+
+        // WaitUnplugComplete blocks until the port drains to Empty(0) or the timeout expires.
+        let resp = client
+            .send_worker_command(WorkerCommand::WaitUnplugComplete(
+                upstream_addr,
+                Duration::from_secs(2),
+            ))
+            .unwrap();
+        assert_eq!(resp, WorkerResponse::UnplugCompleted);
+
+        ack_thread.join().unwrap();
+    }
+
+    // Covers cooperative-unplug fallback: guest never acks, worker must time out so the caller can
+    // fall back to surprise removal.
+    #[test]
+    fn worker_wait_unplug_complete_times_out() {
+        let (rootbus_controller, _rootbus_recvr) = mpsc::channel();
+        let client = WorkerClient::new(rootbus_controller).unwrap();
+        let upstream_addr = PciAddress {
+            bus: 0,
+            dev: 6,
+            func: 1,
+        };
+        let bus = 31;
+        let _port = plug_and_ack(&client, upstream_addr, bus);
+
+        assert_eq!(
+            WorkerResponse::SignalOk,
+            client
+                .send_worker_command(WorkerCommand::SignalHotUnplug(upstream_addr))
+                .unwrap()
+        );
+
+        // Don't signal_cc. Expect UnplugTimedOut when the short timeout elapses.
+        let resp = client
+            .send_worker_command(WorkerCommand::WaitUnplugComplete(
+                upstream_addr,
+                Duration::from_millis(100),
+            ))
+            .unwrap();
+        assert_eq!(resp, WorkerResponse::UnplugTimedOut);
     }
 }
