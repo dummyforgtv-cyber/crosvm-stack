@@ -1,0 +1,52 @@
+name: restack
+
+on:
+  schedule:
+    - cron: "17 14 * * *"  # daily, 6:17 AM PST
+  workflow_dispatch:
+  push:
+    branches: [stack-config]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: restack
+  cancel-in-progress: false
+
+jobs:
+  restack:
+    runs-on: ubuntu-latest
+    outputs:
+      ci_refs: ${{ steps.restack.outputs.ci_refs }}
+      main_sha: ${{ steps.restack.outputs.main_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: stack-config
+          fetch-depth: 0
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+      - name: Restack
+        id: restack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git config user.name "crosvm-stack restack"
+          git config user.email "crosvm-stack@users.noreply.github.com"
+          python3 tools/restack.py
+
+  ci:
+    needs: restack
+    if: needs.restack.outputs.ci_refs != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJson(needs.restack.outputs.ci_refs) }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ matrix.ref }}
+    permissions:
+      contents: read

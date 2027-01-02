@@ -1,0 +1,39 @@
+upstream:
+  url: https://chromium.googlesource.com/crosvm/crosvm
+  fallback_url: https://github.com/google/crosvm.git
+  branch: main
+
+# Each feature becomes branch feature/<name>.
+# source.type: gerrit  -> change is the TOP CL of the stack; the latest patchset is
+#                         looked up through the Gerrit REST API and the whole parent
+#                         chain down to upstream is replayed.
+#              git     -> url + branch of any git remote.
+# enabled: false keeps the entry but leaves it out of restack and main.
+# base: optional commit; overrides the merge-base with upstream as the start of the stack.
+features:
+  - name: uring-cancel
+    enabled: true
+    source:
+      type: gerrit
+      change: 9053346   # top of: 9053343, 9053344, 9053345, 9053346
+
+  - name: block-speed
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dgreid/crosvm.git
+      branch: topic/block-speed
+
+  - name: vhost-user-hotplug
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dgreid/crosvm.git
+      branch: topic/vhost-user-hotplug
+
+  - name: mesa-seccomp
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dummyforgtv-cyber/crosvm.git
+      branch: topic/mesa-seccomp

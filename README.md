@@ -1,3 +1,32 @@
+<!-- stack-status:start -->
+
+## crosvm-stack status
+
+This branch is an automatically restacked integration of upstream crosvm plus pending feature
+branches.
+
+- Upstream base:
+  [`433d0490a4`](https://chromium.googlesource.com/crosvm/crosvm/+/433d0490a4f543a59da8ed12955d125eb9007846)
+  (2026-12-30 07:14 UTC)
+- Last restack: 2027-01-02 03:31 UTC
+- CI on master:
+  [![ci](https://github.com/dummyforgtv-cyber/crosvm-stack/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dummyforgtv-cyber/crosvm-stack/actions/workflows/ci.yml?query=branch%3Amaster)
+  [![restack](https://github.com/dummyforgtv-cyber/crosvm-stack/actions/workflows/restack.yml/badge.svg?branch=master)](https://github.com/dummyforgtv-cyber/crosvm-stack/actions/workflows/restack.yml?query=branch%3Amaster)
+
+| Feature branch                                                                                                    | Source                                                                                                                                                                                                                                                                                                                            | Stack head                                                                                                        | Commits |
+| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------- |
+| [`feature/uring-cancel`](https://github.com/dummyforgtv-cyber/crosvm-stack/tree/feature/uring-cancel)             | Gerrit [9053343](https://chromium-review.googlesource.com/c/crosvm/crosvm/+/9053343), [9053344](https://chromium-review.googlesource.com/c/crosvm/crosvm/+/9053344), [9053345](https://chromium-review.googlesource.com/c/crosvm/crosvm/+/9053345), [9053346](https://chromium-review.googlesource.com/c/crosvm/crosvm/+/9053346) | [`b4c35c4985`](https://github.com/dummyforgtv-cyber/crosvm-stack/commit/b4c35c4985b01528d05371099c0976e46e80d278) | 4       |
+| [`feature/block-speed`](https://github.com/dummyforgtv-cyber/crosvm-stack/tree/feature/block-speed)               | [dgreid/crosvm `topic/block-speed`](https://github.com/dgreid/crosvm/tree/topic/block-speed)                                                                                                                                                                                                                                      | [`d4d1dcecf8`](https://github.com/dummyforgtv-cyber/crosvm-stack/commit/d4d1dcecf80188e93a4291372cbce88a6221bedf) | 5       |
+| [`feature/vhost-user-hotplug`](https://github.com/dummyforgtv-cyber/crosvm-stack/tree/feature/vhost-user-hotplug) | [dgreid/crosvm `topic/vhost-user-hotplug`](https://github.com/dgreid/crosvm/tree/topic/vhost-user-hotplug)                                                                                                                                                                                                                        | [`c299a8aa8c`](https://github.com/dummyforgtv-cyber/crosvm-stack/commit/c299a8aa8c61e745578eb35d1d24102ba8bb4aff) | 18      |
+| [`feature/mesa-seccomp`](https://github.com/dummyforgtv-cyber/crosvm-stack/tree/feature/mesa-seccomp)             | [dummyforgtv-cyber/crosvm `topic/mesa-seccomp`](https://github.com/dummyforgtv-cyber/crosvm/tree/topic/mesa-seccomp)                                                                                                                                                                                                              | [`7a3876d779`](https://github.com/dummyforgtv-cyber/crosvm-stack/commit/7a3876d779ff9b85399d76c503ae482668f75b71) | 2       |
+
+To add or remove branches, see
+[STACK.md](https://github.com/dummyforgtv-cyber/crosvm-stack/blob/stack-config/STACK.md) and
+[stack.yaml](https://github.com/dummyforgtv-cyber/crosvm-stack/blob/stack-config/stack.yaml). The
+original crosvm README follows.
+
+<!-- stack-status:end -->
+
 # crosvm
 
 ![crosvm logo](./logo/logo_120.png)
