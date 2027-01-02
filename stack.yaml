@@ -30,3 +30,10 @@ features:
       type: git
       url: https://github.com/dgreid/crosvm.git
       branch: topic/vhost-user-hotplug
+
+  - name: mesa-seccomp
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dummyforgtv-cyber/crosvm.git
+      branch: topic/mesa-seccomp

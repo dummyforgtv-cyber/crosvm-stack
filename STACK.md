@@ -48,6 +48,12 @@ features:
       type: git
       url: https://github.com/dgreid/crosvm.git
       branch: topic/vhost-user-hotplug
+  - name: mesa-seccomp
+    enabled: true
+    source:
+      type: git
+      url: https://github.com/dummyforgtv-cyber/crosvm.git
+      branch: topic/mesa-seccomp
 ```
 
 - `name`: branch becomes `feature/<name>`. Letters, digits, `. _ -`.
@@ -59,8 +65,9 @@ features:
 - Optional `base`: commit where the feature starts, if the merge-base with upstream is wrong (for
   example a stack that contains merges from upstream).
 
-With all three entries enabled, the integration commit is an octopus merge with four parents:
-`upstream`, `feature/uring-cancel`, `feature/block-speed` and `feature/vhost-user-hotplug`.
+With all four entries enabled, the integration commit is an octopus merge with five parents:
+`upstream`, `feature/uring-cancel`, `feature/block-speed`, `feature/vhost-user-hotplug` and
+`feature/mesa-seccomp`.
 
 To add a feature, add an entry on `stack-config` and push. That push triggers restack.
 
